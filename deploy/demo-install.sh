@@ -61,9 +61,10 @@ PUB=$($C mer key pub /var/lib/mer/keys/bundle.key | tr -d '\r')
 for u in mer-panel.service mer-sync.timer; do [ "$($C systemctl is-active $u | tr -d '\r')" = active ] && ok "$u is active" || fail "$u is not active"; done
 
 step "3. install the vault, trusting the collector, with its panel on its own address"
-$V bash /inst/install.sh vault "${FROM[@]}" --trust "$PUB" --admin-listen 127.0.0.1:8444 > "$WORK/vault.txt" 2>&1 || { cat "$WORK/vault.txt"; fail "the vault installer failed"; }
+$V bash /inst/install.sh vault "${FROM[@]}" --trust "$PUB" --admin-listen 127.0.0.1:8444 --hostname vault > "$WORK/vault.txt" 2>&1 || { cat "$WORK/vault.txt"; fail "the vault installer failed"; }
 sed -n '/is ready/,/Next steps/p' "$WORK/vault.txt" | sed 's/^/  | /' | head -6
 [ "$($V systemctl is-active mer-vault | tr -d '\r')" = active ] && ok "mer-vault is active" || fail "mer-vault is not active"
+$V grep -q -- "--public-url https://vault:8443" /etc/systemd/system/mer-vault.service && ok "the service tells the panel that clients use https://vault:8443" || fail "the vault service has no --public-url"
 
 # The panel API, as the browser uses it: sign in, then the CSRF token on every change.
 cat > "$WORK/api.sh" <<'EOF'
@@ -87,6 +88,7 @@ job_of() { sed -n 's/.*"job":\([0-9]*\).*/\1/p'; }
 
 step "4. collector panel: repository, source, sync, seal, export"
 CAPI login && ok "signed in to the collector panel as admin"
+CAPI get setup | grep -q '"role":"collector"' && ok "the panel says it is the collector" || fail "the collector panel does not know its role: $(CAPI get setup)"
 CAPI post repos '{"name":"pypi","format":"pypi"}' >/dev/null
 CAPI post repos/pypi/source '{"spec":{"requirement":["requests"],"python":["3.12"]}}' | grep -q requests && ok "source saved"
 J=$(CAPI post repos/pypi/sync '{}' | job_of); [ "$(CAPI wait "$J" | tr -d '\r')" = succeeded ] && ok "sync job $J succeeded" || { CAPI get "jobs/$J"; fail "sync failed"; }
@@ -110,19 +112,32 @@ ok "$(ls "$WORK/usb/bundle-1" | wc -l) files on the 'disk'"
 
 step "6. vault panel: import and publish"
 VAPI login && ok "signed in to the vault panel as admin"
+VAPI get setup | grep -q '"role":"vault"' && ok "the panel says it is the vault" || fail "the vault panel does not know its role: $(VAPI get setup)"
 J=$(VAPI post bundles/import '{"dir":"usb/bundle-1","auto_publish":true}' | job_of); [ "$(VAPI wait "$J" | tr -d '\r')" = succeeded ] && ok "import job $J succeeded" || { VAPI get "jobs/$J"; fail "import failed"; }
 VAPI get overview | grep -q '"live":1' && ok "the repository is published"
 $V sh -c 'curl -sk -o /dev/null -w "%{http_code}" https://127.0.0.1:8443/ui/' | grep -q 404 && ok "the panel is not on the package listener"
+# The panel's client setup uses the package address, not its own (127.0.0.1:8444).
+URL=$(VAPI get repos/pypi/client | sed -n 's/.*"public_url":"\([^"]*\)".*/\1/p' | tr -d '\r')
+[ "$URL" = https://vault:8443 ] && ok "client setup points clients at $URL" || { VAPI get repos/pypi/client; fail "client setup shows the wrong address"; }
 
 step "7. a stock pip installs from the vault, trusting its generated certificate"
 docker cp mer-i-vault:/etc/mer/tls/cert.pem "$WORK/vault.pem"
 docker run -d --name mer-i-client --network "$NET" -v "$WORK/vault.pem:/vault.pem:ro" python:3.12-slim sleep infinity >/dev/null
-docker exec mer-i-client sh -c 'pip install -q --disable-pip-version-check --root-user-action=ignore --cert /vault.pem --index-url https://vault:8443/pypi/simple/ requests' 2>&1 | tail -2 | sed 's/^/  | /'
+docker exec mer-i-client sh -c "pip install -q --disable-pip-version-check --root-user-action=ignore --cert /vault.pem --index-url $URL/pypi/simple/ requests" 2>&1 | tail -2 | sed 's/^/  | /'
 OUT=$(docker exec mer-i-client python -c 'import requests; print(requests.__version__)' | tr -d '\r')
 [ -n "$OUT" ] && ok "requests $OUT installed from the vault" || fail "pip install failed"
 
 step "8. upgrade in place, then uninstall"
+# A re-install where the used bundle key went missing stops, and makes none.
+$C mv /var/lib/mer/keys/bundle.key /var/lib/mer/keys/bundle.key.away
+if $C bash /inst/install.sh collector "${FROM[@]}" > "$WORK/rekey.txt" 2>&1; then fail "the installer made a new bundle key after bundles were sealed"; fi
+grep -q "has sealed bundles" "$WORK/rekey.txt" && ! $C test -e /var/lib/mer/keys/bundle.key \
+  && ok "re-installing without the used bundle key stops, and makes no new key" || { cat "$WORK/rekey.txt"; fail "no refusal for the missing bundle key"; }
+$C mv /var/lib/mer/keys/bundle.key.away /var/lib/mer/keys/bundle.key
+$C bash /inst/install.sh collector "${FROM[@]}" >/dev/null 2>&1 && [ "$($C mer key pub /var/lib/mer/keys/bundle.key | tr -d '\r')" = "$PUB" ] \
+  && ok "with the key back, re-installing the collector keeps it" || fail "re-installing the collector"
 $V bash /inst/install.sh vault "${FROM[@]}" --admin-listen 127.0.0.1:8444 >/dev/null 2>&1 && ok "re-running the installer upgrades"
+$V grep -q -- "--public-url https://vault:8443" /etc/systemd/system/mer-vault.service && ok "the upgrade keeps the address clients use" || fail "the upgrade changed --public-url"
 docker exec mer-i-client sh -c 'pip download -q --no-deps --cert /vault.pem --index-url https://vault:8443/pypi/simple/ -d /tmp/x requests' && ok "the vault still serves after the upgrade"
 $V bash /inst/install.sh --uninstall >/dev/null && ! $V sh -c 'command -v mer' >/dev/null && $V test -d /var/lib/mer && ok "uninstalled; the data is kept"
 

@@ -3,6 +3,10 @@ use crate::{dig, snap_id, MetaError, Result, Tx};
 use mer_core::{BundleId, ChannelId, Digest, Hasher, SnapshotId};
 use rusqlite::{params, OptionalExtension};
 
+/// How long a wish asked for more than once is kept when the wishlist is
+/// full, after it was last asked for.
+pub const WISH_KEPT_MS: i64 = 24 * 3600 * 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelRow {
     pub id: ChannelId,
@@ -23,6 +27,14 @@ pub struct StepRow {
     pub ops: Digest,
     pub op_count: u32,
     pub added_bytes: u64,
+}
+
+/// A bundle sealed on the collector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleRow {
+    pub seq: u64,
+    pub bundle_id: BundleId,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +178,33 @@ impl Tx<'_> {
             params![ch.as_bytes(), seq as i64, id.as_bytes(), now],
         )?;
         Ok(())
+    }
+
+    /// Bundles sealed on this channel, oldest first.
+    pub fn bundle_list(&self, ch: &ChannelId) -> Result<Vec<BundleRow>> {
+        let mut st = self.c.prepare("SELECT seq, bundle_id, created_at FROM bundle WHERE channel = ?1 ORDER BY seq")?;
+        let raws: Vec<(i64, Vec<u8>, i64)> = st
+            .query_map(params![ch.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        raws.into_iter()
+            .map(|(seq, id, created_at)| {
+                Ok(BundleRow {
+                    seq: seq as u64,
+                    bundle_id: BundleId::from_slice(&id).map_err(|_| MetaError::Corrupt("bundle id"))?,
+                    created_at,
+                })
+            })
+            .collect()
+    }
+
+    /// The repo changes one bundle carries.
+    pub fn bundle_steps(&self, ch: &ChannelId, seq: u64) -> Result<Vec<StepRow>> {
+        let mut st = self.c.prepare(&format!(
+            "SELECT {STEP_COLS} FROM bundle_step WHERE channel = ?1 AND bundle_seq = ?2 ORDER BY repo_id"
+        ))?;
+        let raws: Vec<RawStep> =
+            st.query_map(params![ch.as_bytes(), seq as i64], raw_step)?.collect::<rusqlite::Result<_>>()?;
+        raws.into_iter().map(step_row).collect()
     }
 
     pub fn step_insert(&self, ch: &ChannelId, s: &StepRow) -> Result<()> {
@@ -319,13 +358,67 @@ impl Tx<'_> {
     // --------------------------------------------------------------- misses
 
     pub fn miss_record(&self, repo: &str, path: &str, now: i64) -> Result<()> {
-        self.c.execute(
-            "INSERT INTO miss(repo, path, count, first_at, last_at) VALUES (?1, ?2, 1, ?3, ?3)
-             ON CONFLICT(repo, path) DO UPDATE SET count = count + 1, last_at = excluded.last_at",
-            params![repo, path, now],
-        )?;
-        self.history_add("misses", repo, crate::hour_of(now), 1)?;
+        self.miss_add(repo, path, 1, now)
+    }
+
+    /// Count `n` requests for one missing item at once (buffered misses).
+    pub fn miss_add(&self, repo: &str, path: &str, n: u64, now: i64) -> Result<()> {
+        // Cached: run once per item of every counter flush.
+        self.c.prepare_cached(
+            "INSERT INTO miss(repo, path, count, first_at, last_at) VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(repo, path) DO UPDATE SET count = count + excluded.count, last_at = excluded.last_at",
+        )?
+        .execute(params![repo, path, n as i64, now])?;
+        self.history_add("misses", repo, crate::hour_of(now), n)?;
         Ok(())
+    }
+
+    /// Count buffered wishes, keeping the list at `cap` rows at most:
+    /// clients choose the paths, so an unbounded list fills the disk. Known
+    /// wishes are always counted. A new one is added while there is room;
+    /// room is made by forgetting the oldest wishes asked for only once,
+    /// then those not asked for in `WISH_KEPT_MS` (so made-up paths asked
+    /// for twice do not close the list for good), and new wishes beyond
+    /// that are left out. Returns how many were left out.
+    pub fn miss_add_capped(&self, wishes: &[(&str, &str, u64)], cap: u64, now: i64) -> Result<u64> {
+        let mut new = Vec::new();
+        for &(repo, path, n) in wishes {
+            let known = self
+                .c
+                .prepare_cached("UPDATE miss SET count = count + ?3, last_at = ?4 WHERE repo = ?1 AND path = ?2")?
+                .execute(params![repo, path, n as i64, now])?;
+            if known == 0 {
+                new.push((repo, path, n));
+            }
+            self.history_add("misses", repo, crate::hour_of(now), n)?;
+        }
+        if new.is_empty() {
+            return Ok(0);
+        }
+        let rows = self.miss_count()?;
+        let mut room = cap.saturating_sub(rows);
+        if (new.len() as u64) > room {
+            let want = (new.len() as u64 - room).min(rows);
+            room += self.c.execute(
+                "DELETE FROM miss WHERE (repo, path) IN
+                   (SELECT repo, path FROM miss WHERE count = 1 OR last_at < ?2 ORDER BY count > 1, last_at, repo, path LIMIT ?1)",
+                params![want as i64, now - WISH_KEPT_MS],
+            )? as u64;
+        }
+        // The most asked for first.
+        new.sort_by_key(|w| std::cmp::Reverse(w.2));
+        let left_out = (new.len() as u64).saturating_sub(room);
+        for (repo, path, n) in new.into_iter().take(room as usize) {
+            self.c
+                .prepare_cached("INSERT INTO miss(repo, path, count, first_at, last_at) VALUES (?1, ?2, ?3, ?4, ?4)")?
+                .execute(params![repo, path, n as i64, now])?;
+        }
+        Ok(left_out)
+    }
+
+    /// Whether any bundle was ever sealed here (on any channel).
+    pub fn bundle_any(&self) -> Result<bool> {
+        Ok(self.c.query_row("SELECT EXISTS(SELECT 1 FROM bundle)", [], |r| r.get(0))?)
     }
 
     /// Forget one wish. Returns whether it existed.
@@ -339,6 +432,11 @@ impl Tx<'_> {
             Some(r) => self.c.execute("DELETE FROM miss WHERE repo = ?1", params![r])?,
             None => self.c.execute("DELETE FROM miss", [])?,
         })
+    }
+
+    /// How many wishes there are.
+    pub fn miss_count(&self) -> Result<u64> {
+        Ok(self.c.query_row("SELECT COUNT(*) FROM miss", [], |r| r.get::<_, i64>(0))? as u64)
     }
 
     /// Most requested first.
@@ -383,6 +481,15 @@ impl Tx<'_> {
             params![seq, now, actor, action, detail, prev.as_bytes(), hash.as_bytes()],
         )?;
         Ok(seq as u64)
+    }
+
+    /// The newest audit row: its seq and hash. A change means new rows.
+    pub fn audit_head(&self) -> Result<Option<(u64, Digest)>> {
+        let row: Option<(i64, Vec<u8>)> = self
+            .c
+            .query_row("SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        row.map(|(seq, h)| Ok((seq as u64, dig(h)?))).transpose()
     }
 
     pub fn audit_list(&self, limit: u32) -> Result<Vec<AuditRow>> {

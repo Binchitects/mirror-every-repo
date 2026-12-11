@@ -7,10 +7,18 @@
 #   scripts/release.sh v1.2.0 --publish    # also create the GitHub Release
 #   scripts/release.sh v1.2.0 --publish --image   # and push the container image
 #
-# Gates, in order: the tag exists and matches the version in Cargo.toml;
-# lint and the full test suite pass at that tag; the binary builds and runs
-# on a clean Debian. Publishing needs `gh` signed in with the repo scope;
-# --image needs `docker login ghcr.io` (a token with write:packages).
+# Before tagging, from a clean worktree of the commit, one at a time (they
+# share names and ports), with MER_HTTPS_PROXY set where the internet needs
+# a proxy: deploy/demo.sh, deploy/demo-apt.sh, deploy/demo-formats.sh,
+# deploy/demo-install.sh, deploy/demo-ldap.sh, deploy/demo-image.sh,
+# deploy/demo-upgrade.sh and scripts/attack.sh --binary <the built mer>.
+# This script runs none of them.
+#
+# Gates, in order: the tag exists and matches the version in Cargo.toml (bump
+# it in the release commit); lint and the full test suite pass at that tag;
+# the binary builds and runs on a clean Debian. Publishing needs `gh` signed
+# in with the repo scope; --image needs `docker login ghcr.io` (a token with
+# write:packages).
 set -euo pipefail
 trap 'echo "STOPPED at line $LINENO: $BASH_COMMAND" >&2' ERR
 export MSYS_NO_PATHCONV=1

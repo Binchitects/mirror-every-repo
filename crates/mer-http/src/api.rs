@@ -1,19 +1,16 @@
 //! JSON API behind the web panel. Every call except sign-in needs a session,
 //! and every call that changes something needs the session's CSRF token.
-use crate::catalog::{package_of, wish_hint};
-use crate::{header, lock, percent_decode, App, Reply, Surface};
+use crate::catalog::{self, package_of, wish_hint};
+use crate::{header, lock, percent_decode, App, Method, Reply, Request, Surface, MAX_API_BODY};
 use mer_auth::{require, AuthError, Identity, Role};
 use mer_core::EntryOp;
 use mer_meta::MetaError;
 use mer_storage::StorageError;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::sync::atomic::Ordering;
-use tiny_http::{Method, Request};
 
 const COOKIE: &str = "mer_session";
-const MAX_BODY: u64 = 64 * 1024;
 
 /// An error that becomes an HTTP status and a JSON message.
 struct ApiError(u16, String);
@@ -59,6 +56,7 @@ impl From<AuthError> for ApiError {
         match e {
             AuthError::BadCredentials => ApiError(401, e.to_string()),
             AuthError::LockedOut(_) => ApiError(429, e.to_string()),
+            AuthError::Busy => ApiError(503, e.to_string()),
             AuthError::Invalid(_) => ApiError(400, e.to_string()),
             AuthError::Forbidden(_) => ApiError(403, e.to_string()),
             AuthError::Meta(m) => m.into(),
@@ -69,23 +67,68 @@ impl From<AuthError> for ApiError {
     }
 }
 
-fn session_cookie(req: &Request) -> Option<String> {
-    header(req, "Cookie")?.split(';').find_map(|part| {
-        let (k, v) = part.trim().split_once('=')?;
-        (k == COOKIE).then(|| v.to_string())
-    })
+/// The session cookie's name, after the port the browser asked for.
+/// Browsers keep cookies per host, not per port: with one name, two panels
+/// on one host (a collector and a vault, or SSH tunnels to localhost)
+/// signed each other out.
+/// Without a port in Host (or with one that is not a port), the name is
+/// the fixed `mer_session`.
+fn cookie_name(req: &Request) -> String {
+    let port = header(req, "Host").and_then(|h| h.rsplit_once(':')).and_then(|(_, p)| port_number(p));
+    match port {
+        Some(p) => format!("{COOKIE}_{p}"),
+        None => COOKIE.to_string(),
+    }
 }
 
-fn body(req: &mut Request) -> Result<Value, ApiError> {
-    let mut raw = Vec::new();
-    req.as_reader().take(MAX_BODY + 1).read_to_end(&mut raw).map_err(|_| bad("cannot read the request body"))?;
-    if raw.len() as u64 > MAX_BODY {
+/// A port as written: 1 to 5 ASCII digits that make a u16. (`parse` alone
+/// also takes a leading `+`.)
+fn port_number(p: &str) -> Option<u16> {
+    if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    p.parse().ok()
+}
+
+/// The session tokens a request carries, this port's cookie first: the
+/// package port honours a session of the panel's port, and one from
+/// before cookies were named after ports still works. At most 8 are
+/// tried; this port's own are never crowded out by other names.
+fn session_tokens(req: &Request) -> Vec<String> {
+    let own = cookie_name(req);
+    let Some(cookies) = header(req, "Cookie") else { return Vec::new() };
+    let mut found: Vec<(bool, String)> = cookies
+        .split(';')
+        .filter_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            let ours = k == COOKIE || k.strip_prefix(COOKIE).and_then(|r| r.strip_prefix('_')).is_some_and(|p| port_number(p).is_some());
+            ours.then(|| (k != own, v.to_string()))
+        })
+        .collect();
+    // Stable: this port's first, then the others in the order sent.
+    found.sort_by_key(|f| f.0);
+    found.into_iter().take(8).map(|f| f.1).collect()
+}
+
+/// The valid panel session a request carries, with its token.
+fn session(app: &App, req: &Request) -> Option<(String, Identity)> {
+    session_tokens(req).into_iter().find_map(|t| app.auth.session(&t).map(|me| (t, me)))
+}
+
+/// Whether the request carries a valid panel session.
+pub(crate) fn signed_in(app: &App, req: &Request) -> bool {
+    session(app, req).is_some()
+}
+
+fn body(req: &Request) -> Result<Value, ApiError> {
+    let raw = &req.body;
+    if raw.len() as u64 > MAX_API_BODY {
         return Err(ApiError(413, "request body too large".into()));
     }
     if raw.is_empty() {
         return Ok(json!({}));
     }
-    let v: Value = serde_json::from_slice(&raw).map_err(|_| bad("request body is not JSON"))?;
+    let v: Value = serde_json::from_slice(raw).map_err(|_| bad("request body is not JSON"))?;
     if !v.is_object() {
         return Err(bad("request body must be a JSON object"));
     }
@@ -111,10 +154,15 @@ fn query_str(query: &str, name: &str) -> Option<String> {
 }
 
 /// The snapshot a listing is about: the one asked for, else what is
-/// published, else the newest.
+/// published, else the newest. One asked for that does not exist is an
+/// error, not an empty listing.
 fn listing_snapshot(t: &mer_meta::Tx, repo: &mer_meta::Repo, query: &str) -> mer_meta::Result<Option<u64>> {
-    if let Some(seq) = query_str(query, "snapshot").and_then(|s| s.parse::<u64>().ok()) {
-        return Ok(t.snapshot_get(repo.id, seq)?.map(|s| s.seq));
+    if let Some(s) = query_str(query, "snapshot") {
+        let seq: u64 = s.parse().map_err(|_| MetaError::Invalid(format!("{s:?} is not a snapshot number")))?;
+        return match t.snapshot_get(repo.id, seq)? {
+            Some(snap) => Ok(Some(snap.seq)),
+            None => Err(MetaError::NotFound(format!("snapshot {seq} of {}", repo.name))),
+        };
     }
     Ok(match t.live(repo.id)? {
         Some(l) => Some(l.seq),
@@ -139,31 +187,46 @@ fn wishlist_export(app: &App) -> Result<Reply, ApiError> {
     Ok(Reply::text(200, out).with("Content-Disposition", "attachment; filename=\"wishlist.txt\"").with("Cache-Control", "no-store"))
 }
 
-pub(crate) fn handle(app: &App, req: &mut Request, path: &str, query: &str, surface: Surface) -> Reply {
+pub(crate) fn handle(app: &App, req: &Request, path: &str, query: &str, surface: Surface) -> Reply {
     let method = req.method().clone();
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let token = session_cookie(req);
 
     // Sign-in and the "is this a fresh install" probe are the only calls
     // that work without a session.
     match (&method, segments.as_slice()) {
         (Method::Post, ["login"]) => return login(app, req, surface),
+        (Method::Post, ["setup"]) => return setup(app, req, surface),
         (Method::Get, ["setup"]) => {
             return match app.auth.needs_setup() {
-                Ok(needs) => Reply::json(200, json!({ "needs_setup": needs })),
+                // The role is shown on the sign-in page too, so people know
+                // which of the two servers they are signing in to.
+                // `setup_token`: the first administrator can be created here
+                // with the token the server printed (`mer run`).
+                Ok(needs) => Reply::json(200, json!({
+                    "needs_setup": needs,
+                    "setup_token": needs && app.auth.accepts_setup_token(),
+                    "role": site_role(app).ok().flatten(),
+                })),
                 Err(_) => Reply::json(500, json!({ "error": "internal error" })),
             }
         }
         _ => {}
     }
-    let Some(me) = token.as_deref().and_then(|t| app.auth.session(t)) else {
+    let Some((token, me)) = session(app, req) else {
         return Reply::json(401, json!({ "error": "sign in first" }));
     };
+    // Wishes are buffered with the download counters: write them before
+    // the wishlist is shown or changed, so it is current. The overview and
+    // the charts, which are polled, show what the last flush wrote (at most
+    // 5 seconds old) and never wait for one.
+    if segments.first() == Some(&"wishlist") {
+        app.flush_traffic();
+    }
     let result = match method {
         Method::Get if segments.as_slice() == ["wishlist", "export"] => {
             return wishlist_export(app).unwrap_or_else(|ApiError(status, msg)| Reply::json(status, json!({ "error": msg })));
         }
-        Method::Get => get(app, &me, &segments, query),
+        Method::Get => get(app, &me, &segments, query, surface),
         Method::Post => {
             // A page on another site can make the browser send our cookie, but
             // it cannot read this token, so it cannot forge a change.
@@ -171,8 +234,11 @@ pub(crate) fn handle(app: &App, req: &mut Request, path: &str, query: &str, surf
                 return Reply::json(403, json!({ "error": "missing or wrong CSRF token" }));
             }
             if segments.as_slice() == ["logout"] {
-                app.auth.logout(token.as_deref().unwrap_or(""));
-                return Reply::json(200, json!({})).with("Set-Cookie", cookie("", 0, surface.tls));
+                app.auth.logout(&token);
+                // Also the cookie from before they were named after ports.
+                return Reply::json(200, json!({}))
+                    .with("Set-Cookie", cookie(&cookie_name(req), "", 0, surface.tls))
+                    .with("Set-Cookie", cookie(COOKIE, "", 0, surface.tls));
             }
             match body(req) {
                 Ok(b) => post(app, &me, &segments, &b),
@@ -187,23 +253,38 @@ pub(crate) fn handle(app: &App, req: &mut Request, path: &str, query: &str, surf
     }
 }
 
-fn cookie(value: &str, max_age: i64, tls: bool) -> String {
+fn cookie(name: &str, value: &str, max_age: i64, tls: bool) -> String {
     // HttpOnly: scripts cannot read it. SameSite=Strict: other sites cannot send it.
     format!(
-        "{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
+        "{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
         if tls { "; Secure" } else { "" }
     )
 }
 
-fn login(app: &App, req: &mut Request, surface: Surface) -> Reply {
+fn login(app: &App, req: &Request, surface: Surface) -> Reply {
     let attempt = body(req).and_then(|b| {
         let user = str_field(&b, "user")?.to_string();
         let password = str_field(&b, "password")?.to_string();
-        Ok(app.auth.login(&user, &password)?)
+        Ok(app.auth.login_from(&user, &password, req.remote_addr().map(|a| a.ip()))?)
     });
     match attempt {
         Ok(login) => Reply::json(200, me_json(&login.identity))
-            .with("Set-Cookie", cookie(&login.token, mer_auth::SESSION_TTL_MS / 1000, surface.tls)),
+            .with("Set-Cookie", cookie(&cookie_name(req), &login.token, mer_auth::SESSION_TTL_MS / 1000, surface.tls)),
+        Err(ApiError(status, msg)) => Reply::json(status, json!({ "error": msg })),
+    }
+}
+
+/// The first administrator, created with the one-time setup token.
+fn setup(app: &App, req: &Request, surface: Surface) -> Reply {
+    let attempt = body(req).and_then(|b| {
+        let token = str_field(&b, "token")?.to_string();
+        let user = str_field(&b, "user")?.to_string();
+        let password = str_field(&b, "password")?.to_string();
+        Ok(app.auth.setup_first_admin(&token, &user, &password, req.remote_addr().map(|a| a.ip()))?)
+    });
+    match attempt {
+        Ok(login) => Reply::json(200, me_json(&login.identity))
+            .with("Set-Cookie", cookie(&cookie_name(req), &login.token, mer_auth::SESSION_TTL_MS / 1000, surface.tls)),
         Err(ApiError(status, msg)) => Reply::json(status, json!({ "error": msg })),
     }
 }
@@ -212,7 +293,7 @@ fn me_json(me: &Identity) -> Value {
     json!({ "user": me.name, "role": me.role.as_str(), "csrf": me.csrf })
 }
 
-fn get(app: &App, me: &Identity, segments: &[&str], query: &str) -> ApiResult {
+fn get(app: &App, me: &Identity, segments: &[&str], query: &str, surface: Surface) -> ApiResult {
     let st = &app.st;
     match segments {
         ["me"] => Ok(me_json(me)),
@@ -222,6 +303,8 @@ fn get(app: &App, me: &Identity, segments: &[&str], query: &str) -> ApiResult {
         }
         ["jobs", "forms"] => Ok(json!({
             "enabled": app.jobs.is_some(),
+            // What this server is, so the panel can say the right thing.
+            "role": site_role(app)?,
             "files": app.jobs.as_ref().is_some_and(|j| j.cfg.files.is_some()),
             "seal": app.jobs.as_ref().is_some_and(|j| j.cfg.bundle_key.is_some()),
             "forms": crate::jobs::forms_json(),
@@ -246,6 +329,23 @@ fn get(app: &App, me: &Identity, segments: &[&str], query: &str) -> ApiResult {
             })
         }
         ["overview"] => overview(app),
+        ["bundles", "sealed"] => {
+            let list = mer_bundle::sealed_list(st).map_err(bundle_error)?;
+            Ok(json!(list.iter().map(|b| json!({
+                "channel": b.channel.to_hex(), "seq": b.seq, "id": b.bundle_id.to_hex(), "created_at": b.created_at,
+                "bytes": b.bytes, "on_disk": b.on_disk,
+                "repos": b.repos.iter().map(|(name, files, added)| json!({ "repo": name, "files": files, "bytes": added })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>()))
+        }
+        ["bundles", "receiving"] => {
+            let list = mer_bundle::receiving_list(st).map_err(bundle_error)?;
+            Ok(json!(list.iter().map(|b| json!({
+                "channel": b.channel.to_hex(), "seq": b.seq, "id": b.bundle_id.to_hex(), "created_at": b.created_at,
+                "bytes": b.bytes, "segments_have": b.segments_have, "segments_total": b.segments_total,
+                "missing": b.missing.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>(), "updated_at": b.updated_at,
+            })).collect::<Vec<_>>()))
+        }
+        ["repos", repo, "client"] => client_setup(app, repo, surface),
         ["history"] => history(app, query),
         ["repos", repo, "snapshots"] => {
             let rows = st.meta().read(|t| {
@@ -389,7 +489,8 @@ fn get(app: &App, me: &Identity, segments: &[&str], query: &str) -> ApiResult {
             })).collect::<Vec<_>>()))
         }
         ["audit"] => {
-            let (rows, chain) = st.meta().read(|t| Ok((t.audit_list(query_u32(query, "limit", 200, 2000))?, t.audit_verify()?)))?;
+            let (rows, chain, head) = st.meta().read(|t| Ok((t.audit_list(query_u32(query, "limit", 200, 2000))?, t.audit_verify()?, t.audit_head()?)))?;
+            *lock(&app.audit_check) = Some((head, chain.is_ok(), std::time::Instant::now()));
             Ok(json!({
                 "intact": chain.is_ok(),
                 "entries": chain.unwrap_or(0),
@@ -445,8 +546,7 @@ fn history(app: &App, query: &str) -> ApiResult {
         "1y" => (168, 52),
         _ => return Err(bad("range must be 24h, 7d, 30d or 1y")),
     };
-    app.flush_traffic();
-    app.sample_sizes();
+    app.sample_sizes_if_old();
     let now_hour = mer_meta::hour_of(mer_storage::now_ms());
     // The window ends at the next step boundary, so the current hour is inside it.
     let end = (now_hour + step).div_euclid(step) * step;
@@ -490,6 +590,46 @@ fn history(app: &App, query: &str) -> ApiResult {
         Ok(())
     })?;
     Ok(out)
+}
+
+/// What the panel needs to show a repository's client setup: where clients
+/// reach the packages, and for apt and apk what the published snapshot holds
+/// (suites and components, repository directories), since a vault has no
+/// sync settings to read them from. Nothing published: no layout.
+fn client_setup(app: &App, repo: &str, surface: Surface) -> ApiResult {
+    let (r, live, entries) = app.st.meta().read(|t| {
+        let r = t.repo_require(repo)?;
+        let live = t.live(r.id)?.map(|l| l.seq);
+        let entries = match live {
+            Some(s) if matches!(r.format.as_str(), "apt" | "apk") => t.entries_at(r.id, s)?,
+            _ => Vec::new(),
+        };
+        Ok((r, live, entries))
+    })?;
+    let address = lock(&app.client_address).clone();
+    let mut v = json!({
+        "repo": r.name, "format": r.format, "private": r.private,
+        "live": live,
+        // Configured with --public-url; null when not.
+        "public_url": address.public_url,
+        // Whether the listener this request came in on serves packages too.
+        "packages_here": surface.packages,
+        "packages_port": address.packages_port,
+        // The self-signed certificate `mer run` made; null for any other.
+        "certificate": address.own_certificate,
+    });
+    let paths = entries.iter().map(|e| e.path.as_str());
+    match r.format.as_str() {
+        "apt" => {
+            v["apt_suites"] = json!(catalog::apt_suites(paths)
+                .into_iter()
+                .map(|(suite, components)| json!({ "suite": suite, "components": components }))
+                .collect::<Vec<_>>());
+        }
+        "apk" => v["apk_dirs"] = json!(catalog::apk_dirs(paths)),
+        _ => {}
+    }
+    Ok(v)
 }
 
 fn overview(app: &App) -> ApiResult {
@@ -553,11 +693,11 @@ fn overview(app: &App) -> ApiResult {
             "store": { "blobs": blobs, "bytes": bytes },
             "repos": repo_json,
             "channels": channels,
-            "wishes": t.miss_list(1_000_000)?.len(),
-            "audit_intact": t.audit_verify()?.is_ok(),
+            "wishes": t.miss_count()?,
         }))
     })?;
     let mut v = v;
+    v["audit_intact"] = json!(app.audit_intact()?);
     let codes: serde_json::Map<String, Value> =
         lock(&app.metrics.by_status).iter().map(|(code, n)| (code.to_string(), json!(n))).collect();
     v["http"] = json!({
@@ -620,7 +760,96 @@ fn schedule_save(app: &App, actor: &str, id: Option<i64>, b: &Value) -> ApiResul
 }
 
 fn no_jobs() -> ApiError {
-    ApiError(409, "this server does not run jobs (start it with mer serve --jobs)".into())
+    ApiError(409, "this server does not run jobs (start it with mer serve --jobs, with the panel on an address of its own: --admin-listen)".into())
+}
+
+fn bundle_error(e: mer_bundle::BundleError) -> ApiError {
+    match e {
+        mer_bundle::BundleError::Meta(m) => m.into(),
+        mer_bundle::BundleError::Storage(s) => s.into(),
+        other => {
+            eprintln!("ERROR: api: {other}");
+            ApiError(500, "internal error".into())
+        }
+    }
+}
+
+/// Whether this server is a collector or a vault: as `mer serve --site-role`
+/// says, else guessed: it seals bundles (or has the key to), or it receives
+/// them (or trusts a collector). `None` for a fresh data directory that has
+/// done neither yet and was not told.
+fn site_role(app: &App) -> Result<Option<&'static str>, ApiError> {
+    if let Some(role) = *lock(&app.site_role) {
+        return Ok(Some(role.as_str()));
+    }
+    if app.jobs.as_ref().is_some_and(|j| j.cfg.bundle_key.is_some()) {
+        return Ok(Some("collector"));
+    }
+    if app.st.root().join("trust.txt").is_file() {
+        return Ok(Some("vault"));
+    }
+    app.st
+        .meta()
+        .read(|t| {
+            let channels = t.channel_list()?;
+            for c in &channels {
+                if c.imported_seq > 0 || !t.bundle_import_list(&c.id)?.is_empty() {
+                    return Ok(Some("vault"));
+                }
+            }
+            Ok(channels.iter().any(|c| c.head_seq > 0).then_some("collector"))
+        })
+        .map_err(ApiError::from)
+        // Only a vault serves package clients at a public address. (Not every
+        // vault has one configured, so this is the last guess, not proof.)
+        .map(|role| role.or_else(|| lock(&app.client_address).public_url.is_some().then_some("vault")))
+}
+
+fn channel_field(app: &App, b: &Value) -> Result<mer_core::ChannelId, ApiError> {
+    let hex = b.get("channel").and_then(Value::as_str).unwrap_or("0000000000000001");
+    let id = mer_core::ChannelId::from_hex(hex).map_err(|_| bad("channel must be 16 hex characters"))?;
+    app.st.meta().read(|t| t.channel_get(&id))?.ok_or_else(|| ApiError(404, format!("no channel {hex}")))?;
+    Ok(id)
+}
+
+/// Queue `mer import retry` for a channel, unless one is already waiting.
+/// Returns the job and whether it is new. One that is running does not count:
+/// it may have passed a repository before the change that asks for this retry.
+fn queue_retry(app: &App, actor: &str, channel: &mer_core::ChannelId, auto_publish: bool) -> Result<(i64, bool), ApiError> {
+    let runner = app.jobs.as_ref().ok_or_else(no_jobs)?;
+    let mut args = vec!["import".into(), "retry".into(), format!("--channel={}", channel.to_hex())];
+    if auto_publish {
+        args.push("--auto-publish".into());
+    }
+    let target = format!("channel {}", channel.to_hex());
+    let args_json = serde_json::to_string(&args).expect("JSON");
+    let now = mer_storage::now_ms();
+    // Check and create in one write transaction, so two requests at the
+    // same moment cannot both find nothing queued and both queue a retry.
+    let (id, new) = app.st.meta().write(|t| {
+        if let Some(id) = t.job_queued("retry", &target)? {
+            return Ok((id, false));
+        }
+        let id = t.job_create("retry", &target, &args_json, actor, now)?;
+        t.audit(now, actor, "job.retry", &format!("job {id}: {target}"))?;
+        if auto_publish {
+            // Who asked for publishing without review stays in the audit
+            // log after the job itself is forgotten.
+            t.audit(now, actor, "job.publish_without_review", &format!("job {id}: {target}"))?;
+        }
+        Ok((id, true))
+    })?;
+    if new {
+        runner.notify();
+    }
+    Ok((id, new))
+}
+
+/// A job that publishes what it brings without review: who asked for that
+/// stays in the audit log after the job itself is forgotten.
+fn audit_unreviewed(app: &App, actor: &str, job: i64, target: &str) -> Result<(), ApiError> {
+    app.st.meta().write(|t| t.audit(mer_storage::now_ms(), actor, "job.publish_without_review", &format!("job {job}: {target}")))?;
+    Ok(())
 }
 
 fn post(app: &App, me: &Identity, segments: &[&str], b: &Value) -> ApiResult {
@@ -667,35 +896,73 @@ fn post(app: &App, me: &Identity, segments: &[&str], b: &Value) -> ApiResult {
         ["bundles", "seal"] => {
             require(me.role, Role::Operator)?;
             let runner = app.jobs.as_ref().ok_or_else(no_jobs)?;
-            let key = runner.cfg.bundle_key.clone().ok_or_else(|| bad("this server has no bundle key (start it with --bundle-key)"))?;
+            let key = runner.cfg.bundle_key.clone().ok_or_else(|| {
+                bad(match *crate::lock(&app.site_role) {
+                    Some(crate::SiteRole::Vault) => "a vault does not seal bundles: the collector does",
+                    _ => "this server has no bundle signing key (mer serve --bundle-key; mer run makes one for a collector)",
+                })
+            })?;
             enqueue(app, actor, "seal", "bundle", vec!["export".into(), "seal".into(), format!("--key={}", key.display())])
         }
         ["bundles", "export"] => {
             require(me.role, Role::Operator)?;
             let runner = app.jobs.as_ref().ok_or_else(no_jobs)?;
             let seq = b.get("seq").and_then(Value::as_u64).filter(|s| *s > 0).ok_or_else(|| bad("seq must be a bundle number"))?;
+            let channel = channel_field(app, b)?;
+            if !st.meta().read(|t| t.bundle_list(&channel))?.iter().any(|x| x.seq == seq) {
+                return Err(ApiError(404, format!("no bundle {seq} has been sealed here")));
+            }
             let out = crate::jobs::confine(runner.cfg.files.as_deref(), str_field(b, "out")?, false).map_err(bad)?;
+            let out_arg = format!("--out={}", out.display());
             if out.exists() {
                 return Err(bad("the export directory exists already; name a new one"));
             }
-            let mut args = vec!["export".into(), "media".into(), format!("--seq={seq}"), format!("--out={}", out.display())];
+            // The job makes the directory only when it runs.
+            if st.meta().read(|t| t.job_active_with_arg("export", &Value::from(out_arg.as_str()).to_string()))? {
+                return Err(bad("an export to that directory is already waiting or running; name a new one"));
+            }
+            let mut args = vec!["export".into(), "media".into(), format!("--channel={}", channel.to_hex()), format!("--seq={seq}"), out_arg];
             if let Some(v) = b.get("volume_size").and_then(Value::as_str).filter(|v| !v.is_empty()) {
                 if !v.bytes().all(|c| c.is_ascii_alphanumeric()) {
                     return Err(bad("volume_size is a size like 4G or fat32"));
                 }
                 args.push(format!("--volume-size={v}"));
             }
-            enqueue(app, actor, "export", &format!("bundle {seq}"), args)
+            // Bundle numbers count per channel; the panel matches on this.
+            let target = match channel.to_hex().as_str() {
+                "0000000000000001" => format!("bundle {seq}"),
+                other => format!("bundle {seq} of channel {other}"),
+            };
+            enqueue(app, actor, "export", &target, args)
         }
         ["bundles", "import"] => {
             require(me.role, Role::Operator)?;
             let runner = app.jobs.as_ref().ok_or_else(no_jobs)?;
             let dir = crate::jobs::confine(runner.cfg.files.as_deref(), str_field(b, "dir")?, true).map_err(bad)?;
             let mut args = vec!["import".into(), "media".into(), dir.display().to_string()];
-            if b.get("auto_publish").and_then(Value::as_bool) == Some(true) {
+            let auto_publish = b.get("auto_publish").and_then(Value::as_bool) == Some(true);
+            if auto_publish {
                 args.push("--auto-publish".into());
             }
-            enqueue(app, actor, "import", &dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), args)
+            let target = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let reply = enqueue(app, actor, "import", &target, args)?;
+            if auto_publish {
+                audit_unreviewed(app, actor, reply["job"].as_i64().unwrap_or_default(), &target)?;
+            }
+            Ok(reply)
+        }
+        ["bundles", "retry"] => {
+            // Repositories that wait (for a quota, an earlier bundle) are
+            // brought forward from what has been imported already.
+            require(me.role, Role::Operator)?;
+            app.jobs.as_ref().ok_or_else(no_jobs)?;
+            let channel = channel_field(app, b)?;
+            let auto_publish = b.get("auto_publish").and_then(Value::as_bool) == Some(true);
+            let (id, new) = queue_retry(app, actor, &channel, auto_publish)?;
+            if !new {
+                return Err(ApiError(409, format!("a retry of this channel is already waiting (job {id})")));
+            }
+            Ok(json!({ "job": id }))
         }
         ["schedules"] => {
             require(me.role, Role::Operator)?;
@@ -739,8 +1006,7 @@ fn post(app: &App, me: &Identity, segments: &[&str], b: &Value) -> ApiResult {
             let runner = app.jobs.as_ref().ok_or_else(no_jobs)?;
             let id: i64 = id.parse().map_err(|_| bad("job number"))?;
             let now = mer_storage::now_ms();
-            let queued = st.meta().write(|t| t.job_cancel_queued(id, now))?;
-            if !queued && !runner.cancel_running(id) {
+            if !runner.cancel(st, id)? {
                 return Err(ApiError(409, "the job is not queued or running".into()));
             }
             st.meta().write(|t| t.audit(now, actor, "job.cancel", &format!("job {id}")))?;
@@ -775,8 +1041,14 @@ fn post(app: &App, me: &Identity, segments: &[&str], b: &Value) -> ApiResult {
                 Some(Value::Null) => Some(None),
                 Some(v) => Some(Some(v.as_u64().filter(|d| (1..=3650).contains(d)).ok_or_else(|| bad("stale_after_days must be between 1 and 3650, or null"))? as u32)),
             };
-            st.meta().write(|t| {
+            // Channels where this repository waits for room.
+            let blocked = st.meta().write(|t| {
                 let r = t.repo_require(repo)?;
+                let raised = match (quota, r.quota_bytes) {
+                    (Some(None), Some(_)) => true,
+                    (Some(Some(new)), Some(old)) => new > old,
+                    _ => false,
+                };
                 if let Some(p) = private {
                     t.repo_set_private(r.id, p)?;
                 }
@@ -787,9 +1059,28 @@ fn post(app: &App, me: &Identity, segments: &[&str], b: &Value) -> ApiResult {
                     t.repo_set_stale_days(r.id, days)?;
                 }
                 t.audit(mer_storage::now_ms(), actor, "repo.settings", &format!("{repo} {b}"))?;
-                Ok(())
+                let mut blocked = Vec::new();
+                if raised {
+                    for c in t.channel_list()? {
+                        if t.repo_import_get(&c.id, r.id)?.is_some_and(|ri| ri.state == "quota_blocked") {
+                            blocked.push(c.id);
+                        }
+                    }
+                }
+                Ok(blocked)
             })?;
-            Ok(json!({ "ok": true }))
+            // With more room, what was waiting is applied now, as `mer import retry` does.
+            if blocked.is_empty() {
+                return Ok(json!({ "ok": true }));
+            }
+            if app.jobs.is_none() {
+                return Ok(json!({ "ok": true, "retry": "needed" }));
+            }
+            let mut jobs = Vec::new();
+            for c in &blocked {
+                jobs.push(queue_retry(app, actor, c, false)?.0);
+            }
+            Ok(json!({ "ok": true, "retry": "queued", "jobs": jobs }))
         }
         ["users"] => {
             require(me.role, Role::Admin)?;
@@ -801,10 +1092,16 @@ fn post(app: &App, me: &Identity, segments: &[&str], b: &Value) -> ApiResult {
             require(me.role, Role::Admin)?;
             let role = b.get("role").and_then(Value::as_str).map(Role::parse).transpose()?;
             let disabled = b.get("disabled").and_then(Value::as_bool);
+            let password = b.get("password").and_then(Value::as_str);
+            // Your own needs the current one (me/password), so a session
+            // left open cannot take the account over.
+            if password.is_some() && *name == me.name {
+                return Err(bad("change your own password under Change my password"));
+            }
             if role.is_some() || disabled.is_some() {
                 app.auth.update_user(name, role, disabled, actor)?;
             }
-            if let Some(pw) = b.get("password").and_then(Value::as_str) {
+            if let Some(pw) = password {
                 app.auth.set_password(name, pw, actor)?;
             }
             Ok(json!({ "ok": true }))
@@ -857,11 +1154,74 @@ fn post(app: &App, me: &Identity, segments: &[&str], b: &Value) -> ApiResult {
             Ok(json!({ "removed": removed }))
         }
         ["maintenance", "gc"] => {
-            require(me.role, Role::Operator)?;
-            let hours = b.get("grace_hours").and_then(Value::as_u64).unwrap_or(24).min(24 * 365);
+            // Deletes content for good: for admins. At least an hour of grace,
+            // so content that an import or sync is still writing is kept.
+            require(me.role, Role::Admin)?;
+            let hours = b.get("grace_hours").and_then(Value::as_u64).unwrap_or(24).clamp(1, 24 * 365);
+            if app.jobs.is_some() {
+                // A job: it may take long, and it waits for the jobs before it.
+                return enqueue(app, actor, "gc", "store", vec!["gc".into(), format!("--grace-hours={hours}")]);
+            }
             let r = st.gc(hours as i64 * 3_600_000)?;
+            st.meta().write(|t| {
+                t.audit(
+                    mer_storage::now_ms(),
+                    actor,
+                    "maintenance.gc",
+                    &format!("grace {hours} h: {} unreferenced, {} deleted, {} bytes freed", r.orphaned, r.deleted, r.bytes_freed),
+                )
+            })?;
             Ok(json!({ "unreferenced": r.orphaned, "deleted": r.deleted, "bytes_freed": r.bytes_freed }))
         }
         _ => Err(ApiError(404, "no such API".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(host: Option<&str>, cookie: Option<&str>) -> Request {
+        let mut headers = Vec::new();
+        if let Some(h) = host {
+            headers.push(("host".to_string(), h.to_string()));
+        }
+        if let Some(c) = cookie {
+            headers.push(("cookie".to_string(), c.to_string()));
+        }
+        Request { method: Method::Get, url: "/api/me".into(), headers, peer: None, body: Vec::new() }
+    }
+
+    #[test]
+    fn the_cookie_name_has_digits_after_it_or_nothing() {
+        let name = |h: Option<&str>| cookie_name(&req(h, None));
+        assert_eq!(name(Some("vault:9443")), "mer_session_9443");
+        assert_eq!(name(Some("[::1]:9443")), "mer_session_9443");
+        assert_eq!(name(Some("vault:0")), "mer_session_0");
+        // No port, or one that is not a port: the fixed name.
+        for h in [None, Some(""), Some("vault"), Some("[::1]"), Some("vault:"), Some("vault:99999"), Some("vault:-1"), Some("vault:+9443"),
+                  Some("vault:9443 "), Some("vault:94a3"), Some("vault:٩٤٤٣"), Some("vault:9443; Path=/"), Some("vault:000009443")] {
+            assert_eq!(name(h), "mer_session", "{h:?}");
+        }
+        for h in ["a:1", "a:65535", "x:+1", "x:1/", "x:;", "[::1]:٣", "x:1=2"] {
+            let n = name(Some(h));
+            let suffix = n.strip_prefix("mer_session").unwrap();
+            assert!(suffix.is_empty() || (suffix.starts_with('_') && suffix[1..].bytes().all(|b| b.is_ascii_digit())), "{h}: {n}");
+        }
+    }
+
+    #[test]
+    fn this_ports_cookie_is_tried_first() {
+        let tokens = |cookie: &str| session_tokens(&req(Some("vault:9443"), Some(cookie)));
+        assert_eq!(tokens("mer_session=old; mer_session_9443=new"), ["new", "old"]);
+        assert_eq!(tokens("mer_session_8443=other; mer_session=old; mer_session_9443=new"), ["new", "other", "old"]);
+        // Names that are not ours are passed over.
+        assert_eq!(tokens("mer_session_+9443=x; mer_session_x=y; mer_sessionz=z; other=w; mer_session_9443=new"), ["new"]);
+        // More cookies than are tried do not crowd this port's out.
+        let many: String = (1..20).map(|p| format!("mer_session_{p}=t{p}; ")).collect();
+        let got = tokens(&format!("{many}mer_session_9443=new"));
+        assert_eq!((got.len(), got[0].as_str()), (8, "new"));
+        // Without a port in Host, the plain name is this port's.
+        assert_eq!(session_tokens(&req(Some("vault"), Some("mer_session_9443=a; mer_session=b"))), ["b", "a"]);
     }
 }

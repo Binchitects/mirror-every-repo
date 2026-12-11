@@ -1,12 +1,11 @@
 //! Serving published snapshots to package clients.
-use crate::{formats, header, percent_decode, App, Reply};
+use crate::{formats, header, percent_decode, App, Method, Reply, Request};
 use base64::Engine;
 use mer_blob::StoreError;
 use mer_core::{validate_path, EntryRec, EntryRole};
 use mer_meta::MetaError;
 use mer_storage::{Lookup, StorageError};
 use std::sync::atomic::Ordering;
-use tiny_http::{Method, Request};
 
 fn content_type(path: &str) -> &'static str {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -106,6 +105,10 @@ pub(crate) fn serve(app: &App, req: &Request, raw: &str, tls: bool, via_v2: bool
     let mut record_wish = matches!(repo_row.format.as_str(), "raw" | "apt");
     let mut whole = false;
     match formats::route(app, req, tls, &repo_row, path) {
+        // Only GET and HEAD reach files; other methods are for format handlers.
+        formats::Route::Unhandled if !matches!(req.method(), Method::Get | Method::Head) => {
+            return Reply::text(405, "method not allowed\n").with("Allow", "GET, HEAD");
+        }
         formats::Route::Unhandled => {}
         formats::Route::Done(reply) => return reply,
         formats::Route::Redirect(location) => return Reply::empty(301, vec![("Location", location)]),
@@ -146,7 +149,7 @@ pub(crate) fn serve(app: &App, req: &Request, raw: &str, tls: bool, via_v2: bool
         if let (true, Some(path)) = (published && record_wish, wish) {
             if repo_row.format != "apt" || path.starts_with("pool/") {
                 app.metrics.misses.fetch_add(1, Ordering::Relaxed);
-                let _ = st.lookup_published(repo, path, true);
+                app.wish(repo, path, req.remote_addr().map(|a| a.ip()));
             }
         }
         return Reply::text(404, "not found\n");
@@ -197,7 +200,8 @@ pub(crate) fn serve(app: &App, req: &Request, raw: &str, tls: bool, via_v2: bool
 }
 
 /// Plain-text list of repositories, for a listener without the web panel.
-pub(crate) fn index(app: &App) -> Reply {
+/// Private ones are listed only to those who may read them.
+pub(crate) fn index(app: &App, req: &Request) -> Reply {
     let mut out = String::from("mirror-every-repo vault\n\n");
     let repos = app.st.meta().read(|t| {
         let mut rows = Vec::new();
@@ -210,6 +214,9 @@ pub(crate) fn index(app: &App) -> Reply {
     match repos {
         Ok(rows) => {
             for (r, live) in rows {
+                if r.private && !crate::may_see_private(app, req, &r.name) {
+                    continue;
+                }
                 match live {
                     Some(l) => out.push_str(&format!("/{}/  {}  snapshot {}\n", r.name, r.format, l.seq)),
                     None => out.push_str(&format!("/{}/  {}  nothing published\n", r.name, r.format)),

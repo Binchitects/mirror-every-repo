@@ -5,6 +5,8 @@
 //! foo", so the panel can list packages instead of paths, summarise a
 //! snapshot by package, and say what to add on the collector for a wish.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 /// (package, version) of a stored file. `None` for index files, signatures
 /// and anything else that is not itself a package.
 pub(crate) fn package_of(format: &str, path: &str) -> Option<(String, String)> {
@@ -215,6 +217,51 @@ pub(crate) fn wish_hint(format: &str, wish: &str) -> Option<String> {
     }
 }
 
+/// The suites of an apt snapshot and the components of each, as a client
+/// names them in sources.list: from `dists/<suite>/<component>/binary-<arch>/`.
+/// A suite is what has a `Release` or `InRelease` (it may contain a `/`);
+/// components come with `main` first, then by name.
+pub(crate) fn apt_suites<'a>(paths: impl Iterator<Item = &'a str> + Clone) -> Vec<(String, Vec<String>)> {
+    let releases: BTreeSet<&str> = paths
+        .clone()
+        .filter_map(|p| p.strip_prefix("dists/"))
+        .filter_map(|p| p.strip_suffix("/InRelease").or_else(|| p.strip_suffix("/Release")))
+        .collect();
+    let mut suites: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in paths {
+        let Some(rest) = path.strip_prefix("dists/") else { continue };
+        let segments: Vec<&str> = rest.split('/').collect();
+        let Some(bin) = segments.iter().position(|s| s.starts_with("binary-")) else { continue };
+        if bin < 2 {
+            continue;
+        }
+        // The longest prefix that is a suite with a Release; else one segment.
+        let split = (1..bin).rev().find(|&n| releases.contains(segments[..n].join("/").as_str())).unwrap_or(1);
+        suites.entry(segments[..split].join("/")).or_default().insert(segments[split..bin].join("/"));
+    }
+    suites
+        .into_iter()
+        .map(|(suite, comps)| {
+            let mut comps: Vec<String> = comps.into_iter().collect();
+            comps.sort_by_key(|c| (c != "main", c.clone()));
+            (suite, comps)
+        })
+        .collect()
+}
+
+/// The repositories of an apk snapshot, as a client lists them in
+/// /etc/apk/repositories: the `<dir>` of each `<dir>/<arch>/APKINDEX.tar.gz`.
+pub(crate) fn apk_dirs<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let dirs: BTreeSet<&str> = paths
+        .filter_map(|p| p.strip_suffix("/APKINDEX.tar.gz"))
+        .filter_map(|p| p.rsplit_once('/').map(|(dir, _arch)| dir))
+        .filter(|d| !d.is_empty())
+        .collect();
+    let mut dirs: Vec<String> = dirs.into_iter().map(str::to_string).collect();
+    dirs.sort_by_key(|d| (d != "main", d.clone()));
+    dirs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +394,50 @@ mod apk_names {
             n += 1;
         }
         assert!(n > 600, "{n}");
+    }
+}
+
+#[cfg(test)]
+mod client_layout {
+    use super::*;
+
+    #[test]
+    fn apt_suites_and_components_come_from_the_index_paths() {
+        let paths = [
+            "dists/trixie/InRelease",
+            "dists/trixie/Release",
+            "dists/trixie/non-free/binary-amd64/Packages.gz",
+            "dists/trixie/main/binary-amd64/Packages",
+            "dists/trixie/main/binary-arm64/by-hash/SHA256/ab12",
+            "dists/trixie/contrib/binary-amd64/Packages.gz",
+            "dists/trixie-updates/InRelease",
+            "dists/trixie-updates/main/binary-amd64/Packages.gz",
+            // A suite with a slash in its name, as old security suites had.
+            "dists/buster/updates/Release",
+            "dists/buster/updates/main/binary-amd64/Packages.gz",
+            "pool/main/h/hello/hello_2.10-3_amd64.deb",
+            "keys/site.asc",
+            "evidence/trixie/InRelease",
+        ];
+        let suites = apt_suites(paths.iter().copied());
+        let want = |s: &str, c: &[&str]| (s.to_string(), c.iter().map(|c| c.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            suites,
+            vec![want("buster/updates", &["main"]), want("trixie", &["main", "contrib", "non-free"]), want("trixie-updates", &["main"])]
+        );
+        assert!(apt_suites(["pool/main/h/hello/hello_2.10-3_amd64.deb"].iter().copied()).is_empty());
+    }
+
+    #[test]
+    fn apk_repositories_are_the_directories_with_an_index() {
+        let paths = [
+            "community/x86_64/APKINDEX.tar.gz",
+            "community/x86_64/fzf-0.60.0-r1.apk",
+            "main/aarch64/APKINDEX.tar.gz",
+            "main/x86_64/APKINDEX.tar.gz",
+            "testing/x86_64/foo-1-r0.apk",
+        ];
+        assert_eq!(apk_dirs(paths.iter().copied()), ["main", "community"]);
+        assert_eq!(apk_dirs(["community/x86_64/APKINDEX.tar.gz"].iter().copied()), ["community"]);
     }
 }

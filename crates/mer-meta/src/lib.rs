@@ -14,8 +14,9 @@ pub use history::*;
 pub use snapshot::*;
 
 use mer_core::{CoreError, Digest, SnapshotId};
-use rusqlite::{Connection, TransactionBehavior};
-use std::path::Path;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const SCHEMA_VERSION: i64 = 5;
@@ -42,8 +43,18 @@ pub enum MetaError {
 pub type Result<T> = std::result::Result<T, MetaError>;
 
 pub struct Meta {
+    /// The one connection that writes (and reads, when there are no readers).
     conn: Mutex<Connection>,
+    /// Read-only connections, opened when first needed, so a read does not
+    /// wait for another read or for a write (WAL lets them run side by side).
+    /// Empty for an in-memory database, which cannot be shared.
+    readers: Vec<Mutex<Option<Connection>>>,
+    path: Option<PathBuf>,
+    next_reader: AtomicUsize,
 }
+
+/// Read-only connections per database.
+const READERS: usize = 8;
 
 /// A transaction. Every typed operation is a method on this.
 pub struct Tx<'a> {
@@ -52,11 +63,27 @@ pub struct Tx<'a> {
 
 impl Meta {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        let mut m = Self::init(Connection::open(path.as_ref())?)?;
+        m.path = Some(path.as_ref().to_path_buf());
+        m.readers = (0..READERS).map(|_| Mutex::new(None)).collect();
+        Ok(m)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
+    }
+
+    fn open_reader(&self) -> Result<Connection> {
+        let path = self.path.as_deref().ok_or(MetaError::Invalid("no database file".into()))?;
+        // Never create: a database that went away is an error for a
+        // reader, not a new empty file.
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+        let c = Connection::open_with_flags(path, flags)?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        // A read closure that tried to write would fail here rather than
+        // write outside the write lock.
+        c.pragma_update(None, "query_only", "ON")?;
+        Ok(c)
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -77,7 +104,7 @@ impl Meta {
                 conn.execute_batch(&format!("BEGIN;\n{sql}\nPRAGMA user_version = {target};\nCOMMIT;"))?;
             }
         }
-        Ok(Meta { conn: Mutex::new(conn) })
+        Ok(Meta { conn: Mutex::new(conn), readers: Vec::new(), path: None, next_reader: AtomicUsize::new(0) })
     }
 
     /// Run `f` in one write transaction. Any error rolls everything back.
@@ -91,6 +118,22 @@ impl Meta {
 
     /// Run `f` against one consistent view. Nothing is committed.
     pub fn read<T>(&self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
+        if !self.readers.is_empty() {
+            // A free reader if there is one, else wait for the next in turn.
+            let n = self.readers.len();
+            let start = self.next_reader.fetch_add(1, Ordering::Relaxed);
+            let mut slot = (0..n)
+                .find_map(|i| self.readers[(start + i) % n].try_lock().ok())
+                .unwrap_or_else(|| self.readers[start % n].lock().unwrap_or_else(|e| e.into_inner()));
+            if slot.is_none() {
+                *slot = self.open_reader().ok();
+            }
+            if let Some(conn) = slot.as_mut() {
+                let t = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+                return f(&Tx { c: &t });
+            }
+            // The reader could not be opened: read through the writer.
+        }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let t = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         f(&Tx { c: &t })

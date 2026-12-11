@@ -81,6 +81,112 @@ pub struct StagedInfo {
     pub segments_total: u32,
 }
 
+/// A bundle the vault has started to receive and not yet imported, as read
+/// from the database and the staging directory by anyone (the web panel),
+/// without the trust file and without touching anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivingInfo {
+    pub channel: ChannelId,
+    pub seq: u64,
+    pub bundle_id: BundleId,
+    /// When the collector sealed it.
+    pub created_at: Option<i64>,
+    pub bytes: Option<u64>,
+    /// Segments on disk and in all; `None` when nothing is kept on disk.
+    pub segments_have: Option<u32>,
+    pub segments_total: Option<u32>,
+    /// Segment ranges still missing (the first few).
+    pub missing: Vec<Range<u32>>,
+    /// When a segment last arrived (ms).
+    pub updated_at: Option<i64>,
+}
+
+/// How many missing ranges a listing names.
+const LISTED_GAPS: usize = 20;
+
+/// Bundles partly received: recorded as receiving, not yet imported. The
+/// segments are counted from what is on disk without checking them again
+/// (the import checks every one): a slot that has arrived ends in its
+/// checksum, one that has not is still all zeros.
+pub fn receiving_list(st: &Storage) -> Result<Vec<ReceivingInfo>> {
+    let channels = st.meta().read(|t| t.channel_list())?;
+    let mut out = Vec::new();
+    for ch in &channels {
+        let rows = st.meta().read(|t| t.bundle_import_list(&ch.id))?;
+        for b in rows.iter().filter(|b| b.state == "receiving") {
+            let mut info = ReceivingInfo {
+                channel: ch.id,
+                seq: b.seq,
+                bundle_id: b.bundle_id,
+                created_at: None,
+                bytes: None,
+                segments_have: None,
+                segments_total: None,
+                missing: Vec::new(),
+                updated_at: None,
+            };
+            let suffix = format!("-s{:010}-{}", b.seq, &b.bundle_id.to_hex()[..16]);
+            let dir = std::fs::read_dir(st.root().join("staging").join(ch.id.to_hex()))
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix)));
+            if let Some(dir) = dir {
+                let desc = std::fs::read(dir.join("descriptor.bin"))
+                    .ok()
+                    .and_then(|e| crate::collect::read_own_descriptor(&e).ok())
+                    .filter(|d| d.bundle_id == b.bundle_id);
+                if let Some((desc, params)) = desc.and_then(|d| params_of(&d).ok().map(|p| (d, p))) {
+                    info.created_at = Some(desc.created_at);
+                    info.bytes = Some(desc.stream_len);
+                    info.segments_total = Some(params.segment_count);
+                    if let Ok((have, missing, modified)) = count_slots(&dir.join("slots.part"), &params) {
+                        info.segments_have = Some(have);
+                        info.missing = missing;
+                        info.updated_at = modified;
+                    }
+                }
+            }
+            out.push(info);
+        }
+    }
+    Ok(out)
+}
+
+/// Slots on disk, the first missing ranges, and when the file last changed.
+fn count_slots(path: &Path, params: &BundleParams) -> std::io::Result<(u32, Vec<Range<u32>>, Option<i64>)> {
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    let slot = params.slot_size as u64;
+    let (mut have, mut missing) = (0u32, Vec::<Range<u32>>::new());
+    let mut tail = [0u8; 4];
+    for i in 0..params.segment_count {
+        let end = (i as u64 + 1) * slot;
+        let arrived = end <= meta.len() && {
+            file.seek(SeekFrom::Start(end - 4))?;
+            file.read_exact(&mut tail)?;
+            tail != [0; 4]
+        };
+        if arrived {
+            have += 1;
+            continue;
+        }
+        let full = missing.len() >= LISTED_GAPS;
+        match missing.last_mut() {
+            Some(r) if r.end == i => r.end = i + 1,
+            _ if full => {}
+            _ => missing.push(i..i + 1),
+        }
+    }
+    Ok((have, missing, modified))
+}
+
 struct Staged {
     desc: Descriptor,
     params: BundleParams,

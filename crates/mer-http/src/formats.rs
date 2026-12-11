@@ -3,13 +3,12 @@
 //! Most formats are served as the files of the snapshot. A few client
 //! conventions need translating first; that translation lives here so the
 //! snapshot stays a plain tree of files.
-use crate::{header, percent_decode, App, Reply};
+use crate::{header, percent_decode, App, Method, Reply, Request};
 use mer_meta::Repo;
 use mer_storage::Lookup;
 use serde_json::json;
 use std::io::Read;
 use std::sync::atomic::Ordering;
-use tiny_http::Request;
 
 pub(crate) enum Route {
     /// Serve the path as it was asked for.
@@ -147,7 +146,7 @@ fn npm(app: &App, req: &Request, tls: bool, repo: &Repo, raw: &str) -> Route {
         Ok(Lookup::Miss) => {
             // A package that is not mirrored: exactly what the wishlist is for.
             app.metrics.misses.fetch_add(1, Ordering::Relaxed);
-            let _ = app.st.lookup_published(&repo.name, &path, true);
+            app.wish(&repo.name, &path, req.remote_addr().map(|a| a.ip()));
             not_found()
         }
         Ok(Lookup::NotPublished) => not_found(),
@@ -437,7 +436,7 @@ fn composer(app: &App, req: &Request, tls: bool, repo: &Repo, raw: &str) -> Rout
         Ok(Lookup::Miss) => {
             if let Some(n) = &name {
                 app.metrics.misses.fetch_add(1, Ordering::Relaxed);
-                let _ = app.st.lookup_published(&repo.name, n, true);
+                app.wish(&repo.name, n, req.remote_addr().map(|a| a.ip()));
             }
             not_found()
         }
@@ -544,6 +543,9 @@ fn small_blob(app: &App, repo: &Repo, path: &str) -> Result<Option<Vec<u8>>, ()>
 
 /// The registry API root, and the hand-over to normal serving for the rest.
 pub(crate) fn oci_entry(app: &App, req: &Request, rest: &str, tls: bool) -> Reply {
+    if rest.is_empty() && !matches!(req.method(), Method::Get | Method::Head) {
+        return oci_error(405, "UNSUPPORTED", "method not allowed").with("Allow", "GET, HEAD");
+    }
     if rest.is_empty() {
         // Clients ping here first and only learn at this point that
         // credentials are needed. If any image repository is private and the
@@ -561,7 +563,7 @@ pub(crate) fn oci_entry(app: &App, req: &Request, rest: &str, tls: bool) -> Repl
 }
 
 /// `<name>/manifests/<tag or digest>`, `<name>/blobs/<digest>`, `<name>/tags/list`.
-fn oci(app: &App, repo: &Repo, path: &str) -> Route {
+fn oci(app: &App, req: &Request, repo: &Repo, path: &str) -> Route {
     let unknown = |code: &str, what: &str| Route::Done(oci_error(404, code, what));
     let internal = || Route::Done(oci_error(500, "UNKNOWN", "internal error"));
 
@@ -607,7 +609,7 @@ fn oci(app: &App, repo: &Repo, path: &str) -> Route {
             Ok(None) => {
                 // An image or tag that is not mirrored: a wish.
                 app.metrics.misses.fetch_add(1, Ordering::Relaxed);
-                let _ = app.st.lookup_published(&repo.name, &format!("images/{name}:{reference}"), true);
+                app.wish(&repo.name, &format!("images/{name}:{reference}"), req.remote_addr().map(|a| a.ip()));
                 return unknown("MANIFEST_UNKNOWN", "manifest unknown");
             }
             Err(()) => return internal(),
@@ -632,11 +634,18 @@ fn oci(app: &App, repo: &Repo, path: &str) -> Route {
     }
 }
 
+/// A format handler sees the method and the query string (`req.query()`),
+/// but no body: `body_cap` keeps none outside the panel's API, so
+/// `req.body` is always empty here (a body sent is read and dropped).
+/// Requests other than GET and HEAD go to `send`.
 pub(crate) fn route(app: &App, req: &Request, tls: bool, repo: &Repo, path: &str) -> Route {
+    if !matches!(req.method(), Method::Get | Method::Head) {
+        return send(app, req, repo, path);
+    }
     match repo.format.as_str() {
         "pypi" => pypi(repo, path),
         "npm" => npm(app, req, tls, repo, path),
-        "oci" => oci(app, repo, path),
+        "oci" => oci(app, req, repo, path),
         "nuget" => nuget(app, req, tls, repo, path),
         "cargo" => cargo(app, req, tls, repo, path),
         "go" => golang(app, repo, path),
@@ -648,4 +657,10 @@ pub(crate) fn route(app: &App, req: &Request, tls: bool, repo: &Repo, path: &str
         "maven" => maven(path),
         _ => Route::Unhandled,
     }
+}
+
+/// Requests that send something (a search or an audit by POST, for
+/// example). No format takes one yet: every such request is a 405.
+fn send(_app: &App, _req: &Request, _repo: &Repo, _path: &str) -> Route {
+    Route::Unhandled
 }

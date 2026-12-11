@@ -398,8 +398,7 @@ fn a_version_2_database_with_data_is_upgraded_to_sources_jobs_and_history() {
     let b = m.write(|t| t.job_create("seal", "-", "[]", "olga", 11)).unwrap();
     let taken = m.write(|t| t.job_take(12)).unwrap().unwrap();
     assert_eq!((taken.id, taken.state.as_str(), taken.started_at), (a, "running", Some(12)));
-    assert!(m.write(|t| t.job_cancel_queued(b, 13)).unwrap());
-    assert!(!m.write(|t| t.job_cancel_queued(a, 13)).unwrap(), "a running job is not cancelled here");
+    assert!(m.write(|t| t.job_cancel_not_running(b, 13)).unwrap());
     m.write(|t| t.job_log(a, &"x".repeat(MAX_JOB_LOG + 10))).unwrap();
     assert_eq!(m.read(|t| t.job_get(a)).unwrap().unwrap().log.len(), MAX_JOB_LOG, "logs are capped");
     // A restart: what was running is interrupted, never left running.
@@ -408,6 +407,19 @@ fn a_version_2_database_with_data_is_upgraded_to_sources_jobs_and_history() {
     assert_eq!(list.iter().map(|j| (j.id, j.state.as_str())).collect::<Vec<_>>(), [(b, "cancelled"), (a, "interrupted")]);
     assert!(list.iter().all(|j| j.log.is_empty()), "lists leave the logs out");
     assert_eq!(clip_log("é"), "é");
+
+    // A job left running (its end could not be written) no longer holds
+    // back its repository once cancelled; a queued one is cancelled.
+    let c = m.write(|t| t.job_create("sync", "npm", "[]", "olga", 30)).unwrap();
+    let d = m.write(|t| t.job_create("sync", "npm", "[]", "olga", 31)).unwrap();
+    assert_eq!(m.write(|t| t.job_take(32)).unwrap().unwrap().id, c);
+    assert!(m.read(|t| t.job_active("sync", "npm")).unwrap());
+    assert!(m.write(|t| t.job_cancel_not_running(c, 33)).unwrap());
+    assert!(m.write(|t| t.job_cancel_not_running(d, 33)).unwrap());
+    assert!(!m.write(|t| t.job_cancel_not_running(d, 34)).unwrap(), "ended already");
+    assert!(!m.read(|t| t.job_active("sync", "npm")).unwrap());
+    let state = |id| m.read(|t| t.job_get(id)).unwrap().unwrap().state;
+    assert_eq!((state(c).as_str(), state(d).as_str()), ("interrupted", "cancelled"));
 }
 
 #[test]
@@ -437,6 +449,16 @@ fn schedules_come_due_and_remember_their_runs() {
     m.write(|t| t.job_finish(j, "succeeded", Some(0), "", 6)).unwrap();
     assert!(!m.read(|t| t.job_active("sync", "pypi")).unwrap());
 
+    // A running job is active but no longer waiting, so a retry asked for now is a new one.
+    let k = m.write(|t| t.job_create("retry", "c", r#"["--out=/a b"]"#, "olga", 6)).unwrap();
+    assert_eq!(m.read(|t| t.job_queued("retry", "c")).unwrap(), Some(k));
+    assert!(m.read(|t| t.job_active_with_arg("retry", r#""--out=/a b""#)).unwrap());
+    assert!(!m.read(|t| t.job_active_with_arg("retry", r#""--out=/a""#)).unwrap());
+    assert_eq!(m.write(|t| t.job_take(6)).unwrap().map(|j| j.id), Some(k));
+    assert_eq!(m.read(|t| t.job_queued("retry", "c")).unwrap(), None);
+    assert!(m.read(|t| t.job_active("retry", "c")).unwrap());
+    m.write(|t| t.job_finish(k, "succeeded", Some(0), "", 6)).unwrap();
+
     assert!(!m.read(|t| t.job_last_queued_is("seal")).unwrap());
     m.write(|t| t.job_create("seal", "bundle", "[]", "schedule 1", 7)).unwrap();
     assert!(m.read(|t| t.job_last_queued_is("seal")).unwrap());
@@ -448,7 +470,88 @@ fn schedules_come_due_and_remember_their_runs() {
         let id = m.write(|t| t.job_create("sync", "x", "[]", "olga", 10 + i)).unwrap();
         m.write(|t| t.job_finish(id, "succeeded", Some(0), "", 20)).unwrap();
     }
-    assert_eq!(m.write(|t| t.jobs_prune(2)).unwrap(), 3, "finished jobs 1, 4 and 5 are beyond the newest two (6 and 7)");
+    assert_eq!(m.write(|t| t.jobs_prune(2)).unwrap(), 4, "finished jobs 1, 4 and 5 are beyond the newest two (6 and 7)");
     let left: Vec<String> = m.read(|t| t.job_list(100)).unwrap().iter().map(|j| j.state.clone()).collect();
     assert_eq!(left.iter().filter(|s| *s == "queued").count(), 2, "queued jobs stay: {left:?}");
+}
+
+/// Reads of a database file go through read-only connections: they see
+/// every committed write, run while another read is open, and cannot write.
+#[test]
+fn readers_see_commits_and_cannot_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Meta::open(dir.path().join("meta.db")).unwrap();
+    m.write(|t| t.repo_create("r", "raw").map(|_| ())).unwrap();
+    assert!(m.read(|t| t.repo_get("r")).unwrap().is_some());
+    // A read inside a read uses a second connection instead of waiting.
+    let n = m.read(|_| m.read(|t| Ok(t.repo_list()?.len()))).unwrap();
+    assert_eq!(n, 1);
+    let tried = m.read(|t| t.miss_record("r", "x", 1));
+    assert!(tried.is_err(), "a read closure must not be able to write");
+    m.write(|t| t.miss_add("r", "x", 3, 1)).unwrap();
+    assert_eq!(m.read(|t| t.miss_count()).unwrap(), 1);
+    assert_eq!(m.read(|t| t.miss_list(10)).unwrap()[0].count, 3);
+}
+
+/// A reader never creates a database: one that went away stays away.
+#[test]
+fn readers_do_not_create_a_missing_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("meta.db");
+    let m = Meta::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // Each read in turn opens the next reader; all of them now fail to open
+    // and the reads go through the writer.
+    for _ in 0..READERS * 2 {
+        let _ = m.read(|t| t.repo_list());
+    }
+    assert!(!path.exists(), "a reader made a new, empty database");
+}
+
+/// Clients choose the paths of wishes: however many new ones arrive, the
+/// list stays within its cap, and wishes asked for more than once stay.
+#[test]
+fn the_wishlist_is_capped_and_keeps_what_was_asked_for_twice() {
+    let m = Meta::open_in_memory().unwrap();
+    m.write(|t| t.miss_add_capped(&[("pypi", "wanted", 2), ("pypi", "once", 1)], 10, 1)).unwrap();
+    for round in 0..5i64 {
+        let flood: Vec<String> = (0..25).map(|i| format!("junk/{round}/{i}")).collect();
+        let batch: Vec<(&str, &str, u64)> = flood.iter().map(|p| ("pypi", p.as_str(), 1)).collect();
+        let left_out = m.write(|t| t.miss_add_capped(&batch, 10, 10 + round)).unwrap();
+        assert_eq!(left_out, 25 - 9, "room for nine, the tenth is the one asked for twice");
+        assert_eq!(m.read(|t| t.miss_count()).unwrap(), 10);
+    }
+    let list = m.read(|t| t.miss_list(100)).unwrap();
+    assert_eq!((list[0].path.as_str(), list[0].count), ("wanted", 2));
+    assert!(!list.iter().any(|w| w.path == "once"), "the oldest asked for once went first");
+    // A known wish is still counted when the list is full, and it is not
+    // left out.
+    let left_out = m.write(|t| t.miss_add_capped(&[("pypi", "wanted", 3), ("pypi", "new", 1)], 10, 20)).unwrap();
+    assert_eq!(left_out, 0);
+    let list = m.read(|t| t.miss_list(100)).unwrap();
+    assert_eq!((list[0].path.as_str(), list[0].count), ("wanted", 5));
+    assert!(list.iter().any(|w| w.path == "new"));
+    // Every request is in the charts, kept or not.
+    let hour = crate::hour_of(10);
+    let charted: u64 = m.read(|t| t.history_range("misses", hour, hour + 1)).unwrap().iter().map(|p| p.value).sum();
+    assert!(charted >= 2 + 1 + 125, "{charted}");
+}
+
+/// Made-up paths each asked for twice fill the list; new wishes are left
+/// out, but only until a day after the junk was last asked for.
+#[test]
+fn junk_asked_for_twice_closes_the_wishlist_for_a_day_only() {
+    let m = Meta::open_in_memory().unwrap();
+    let junk: Vec<String> = (0..10).map(|i| format!("junk/{i}")).collect();
+    let batch: Vec<(&str, &str, u64)> = junk.iter().map(|p| ("pypi", p.as_str(), 2)).collect();
+    assert_eq!(m.write(|t| t.miss_add_capped(&batch, 10, 1_000)).unwrap(), 0);
+    let left_out = m.write(|t| t.miss_add_capped(&[("pypi", "real", 1)], 10, 2_000)).unwrap();
+    assert_eq!(left_out, 1, "full of wishes asked for twice, and recent");
+    // Asked for again: still kept.
+    m.write(|t| t.miss_add_capped(&[("pypi", "junk/0", 1)], 10, 1_000 + WISH_KEPT_MS)).unwrap();
+    let later = 1_000 + WISH_KEPT_MS + 1;
+    assert_eq!(m.write(|t| t.miss_add_capped(&[("pypi", "real", 1)], 10, later)).unwrap(), 0);
+    let list = m.read(|t| t.miss_list(100)).unwrap();
+    assert_eq!(list.len(), 10);
+    assert!(list.iter().any(|w| w.path == "real") && list.iter().any(|w| w.path == "junk/0"));
 }

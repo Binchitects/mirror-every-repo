@@ -48,6 +48,7 @@ fn get(r: &Rig, path: &str) -> (u16, String, Option<String>, Option<String>) {
 }
 
 fn wishes(r: &Rig) -> Vec<(String, u64)> {
+    r.server.as_ref().unwrap().app().flush_traffic();
     r.st.meta().read(|t| t.miss_list(50)).unwrap().into_iter().map(|m| (m.path, m.count)).collect()
 }
 

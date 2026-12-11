@@ -367,33 +367,60 @@ impl Jobs {
         self.wake.1.notify_all();
     }
 
-    /// Ask the running job to stop. Returns whether `id` is the one running.
-    pub fn cancel_running(&self, id: i64) -> bool {
+    /// Cancel a job: the running one is asked to stop; one still queued,
+    /// or one left marked running whose end could not be written, ends
+    /// here. Returns whether there was such a job. Done under the lock the
+    /// runner takes a job with, so a job it is about to run is never
+    /// marked ended here.
+    pub fn cancel(&self, st: &Storage, id: i64) -> Result<bool, mer_meta::MetaError> {
         let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        match cur.as_mut() {
-            Some((running, stop)) if *running == id => {
+        if let Some((running, stop)) = cur.as_mut() {
+            if *running == id {
                 *stop = true;
-                true
+                return Ok(true);
             }
-            _ => false,
         }
+        st.meta().write(|t| t.job_cancel_not_running(id, now_ms()))
     }
 
     fn stop_requested(&self, id: i64) -> bool {
         matches!(*self.current.lock().unwrap_or_else(|e| e.into_inner()), Some((r, true)) if r == id)
     }
 
-    /// Run queued jobs until the process ends.
-    pub fn run(self: Arc<Self>, st: Arc<Storage>) {
+    /// Jobs left running by an earlier process did not finish. Called
+    /// before the runner and the schedules start, so that no schedule
+    /// skips a repository for a job that is not running.
+    pub fn recover(st: &Storage) {
         if let Err(e) = st.meta().write(|t| t.jobs_interrupt_running(now_ms())) {
             eprintln!("ERROR: jobs: {e}");
         }
+    }
+
+    /// Run queued jobs until the process ends.
+    pub fn run(self: Arc<Self>, st: Arc<Storage>) {
+        // The end of a job that could not be written (a full disk, say).
+        // Its row still says running, which holds back the schedules of its
+        // repository, so it is written again before each next job.
+        let mut unwritten: Option<(i64, &'static str, Option<i64>, String)> = None;
         loop {
-            let next = match st.meta().write(|t| t.job_take(now_ms())) {
-                Ok(j) => j,
-                Err(e) => {
-                    eprintln!("ERROR: jobs: {e}");
-                    None
+            if let Some((id, state, code, log)) = &unwritten {
+                match st.meta().write(|t| t.job_finish(*id, state, *code, log, now_ms())) {
+                    Ok(()) => unwritten = None,
+                    Err(e) => eprintln!("ERROR: jobs: job {id}: writing its end, again: {e}"),
+                }
+            }
+            let next = {
+                let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+                match st.meta().write(|t| t.job_take(now_ms())) {
+                    Ok(Some(job)) => {
+                        *cur = Some((job.id, false));
+                        Some(job)
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        eprintln!("ERROR: jobs: {e}");
+                        None
+                    }
                 }
             };
             let Some(job) = next else {
@@ -405,12 +432,16 @@ impl Jobs {
                 *woken = false;
                 continue;
             };
-            *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some((job.id, false));
             let (state, code, log) = self.execute(&st, job.id, &job.args);
             *self.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Err(e) = st.meta().write(|t| t.job_finish(job.id, state, code, &log, now_ms())) {
+                eprintln!("ERROR: jobs: job {}: writing its end: {e}", job.id);
+                unwritten = Some((job.id, state, code, log));
+                continue;
+            }
             // The newest jobs are kept, with their logs; schedules make many.
-            if let Err(e) = st.meta().write(|t| t.job_finish(job.id, state, code, &log, now_ms()).and_then(|_| t.jobs_prune(KEEP_JOBS).map(|_| ()))) {
-                eprintln!("ERROR: jobs: job {}: {e}", job.id);
+            if let Err(e) = st.meta().write(|t| t.jobs_prune(KEEP_JOBS)) {
+                eprintln!("ERROR: jobs: {e}");
             }
         }
     }

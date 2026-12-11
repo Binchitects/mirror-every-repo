@@ -16,6 +16,10 @@
 #   --listen ADDR       vault: address for package clients and the panel (default 0.0.0.0:8443)
 #   --admin-listen ADDR vault: put the panel on its own address instead; the
 #                       panel can then also import bundles (from $DATA/files)
+#   --public-url URL    vault: the address package clients use, which the panel's
+#                       client setup writes into every line it shows
+#                       (--hostname implies https://<name>:<port of --listen>; with neither,
+#                       none is set; a re-run keeps the one the service had)
 #   --panel ADDR        collector: address of its web panel (default 127.0.0.1:8081;
 #                       reach it with an SSH tunnel)
 #   --hostname NAME     vault: name in the generated TLS certificate (default: this host's name)
@@ -29,7 +33,7 @@
 set -euo pipefail
 
 REPO="Binchitects/mirror-every-repo"
-ROLE="" VERSION="" BINARY="" DATA="/var/lib/mer" LISTEN="0.0.0.0:8443" ADMIN_LISTEN="" PANEL="127.0.0.1:8081" HOSTNAME_="" TLS_CERT="" TLS_KEY=""
+ROLE="" VERSION="" BINARY="" DATA="/var/lib/mer" LISTEN="0.0.0.0:8443" ADMIN_LISTEN="" PUBLIC_URL="" PANEL="127.0.0.1:8081" HOSTNAME_="" TLS_CERT="" TLS_KEY=""
 NO_TLS=0 NO_START=0 UNINSTALL=0 PURGE=0
 TRUST=()
 LIB=/usr/local/lib/mer CONF=/etc/mer
@@ -49,6 +53,7 @@ while [ $# -gt 0 ]; do
     --data) DATA="${2:?}"; shift ;;
     --listen) LISTEN="${2:?}"; shift ;;
     --admin-listen) ADMIN_LISTEN="${2:?}"; shift ;;
+    --public-url) PUBLIC_URL="${2:?}"; shift ;;
     --panel) PANEL="${2:?}"; shift ;;
     --hostname) HOSTNAME_="${2:?}"; shift ;;
     --tls-cert) TLS_CERT="${2:?}"; shift ;;
@@ -236,6 +241,16 @@ if [ "$ROLE" = vault ]; then
     fi
     SERVE+=(--tls-cert "$CONF/tls/cert.pem" --tls-key "$CONF/tls/key.pem")
   fi
+  # Where clients reach the packages, for the client setup the panel shows.
+  # Only an address someone named is written down: without one the panel uses
+  # the address it was opened at. A re-run keeps what the service had.
+  HOST="${HOSTNAME_:-$(host_name)}"
+  if [ -z "$PUBLIC_URL" ] && [ -n "$HOSTNAME_" ]; then
+    case "$HOSTNAME_" in *:*) PUBLIC_URL="$SCHEME://[$HOSTNAME_]:${LISTEN##*:}" ;; *) PUBLIC_URL="$SCHEME://$HOSTNAME_:${LISTEN##*:}" ;; esac
+  elif [ -z "$PUBLIC_URL" ] && [ -f /etc/systemd/system/mer-vault.service ]; then
+    PUBLIC_URL=$(sed -n 's/^ExecStart=.* --public-url \([^ ]*\).*/\1/p' /etc/systemd/system/mer-vault.service)
+  fi
+  if [ -n "$PUBLIC_URL" ]; then SERVE+=(--public-url "$PUBLIC_URL"); fi
   if [ ${#TRUST[@]} -gt 0 ]; then
     MER key trust "$DATA/trust.txt" "${TRUST[@]}" >/dev/null
     say "trusting bundles from ${#TRUST[@]} collector key(s)"
@@ -253,6 +268,8 @@ Wants=network-online.target
 User=mer
 Group=mer
 Environment=MER_DATA=$DATA
+# What the panel shows this server as (mer serve --site-role).
+Environment=MER_ROLE=vault
 EnvironmentFile=-$CONF/ldap.env
 ExecStart=$LIB/mer ${SERVE[*]}
 Restart=on-failure
@@ -285,9 +302,8 @@ EOF
       say "the vault is running (systemctl status mer-vault)"
     fi
   else
-    warn "no systemd here; start the vault yourself: runuser -u mer -- $LIB/mer --data $DATA ${SERVE[*]}"
+    warn "no systemd here; start the vault yourself: runuser -u mer -- env MER_ROLE=vault $LIB/mer --data $DATA ${SERVE[*]}"
   fi
-  HOST="${HOSTNAME_:-$(host_name)}"
   PANEL_PORT="${ADMIN_LISTEN:-$LISTEN}"
   cat <<EOF
 
@@ -304,7 +320,8 @@ Next steps
   2. Import what the collector exported, from a mounted disk:
        sudo mer import media /mnt/usb
      then review and publish in the web panel.
-  3. Point clients at $SCHEME://$HOST:${LISTEN##*:}/<repo>/ ("Client setup" in the panel shows the exact lines).
+  3. Point clients at ${PUBLIC_URL:-$SCHEME://$HOST:${LISTEN##*:}}/<repo>/ ("Client setup" in the panel shows the
+     exact lines; set the address it writes with --public-url, by running this installer again).
 EOF
 fi
 
@@ -312,6 +329,19 @@ fi
 if [ "$ROLE" = collector ]; then
   install -d -m 700 -o mer -g mer "$DATA/keys"
 
+  # A new key where one was used already breaks vaults (bundle key) or apt
+  # clients (site key): stop instead, before anything is made.
+  # Read whole first: a failing command must stop here, not read as "none".
+  if [ ! -f "$DATA/keys/bundle.key" ] || [ ! -d "$DATA/keys/gnupg" ]; then
+    STATUS="$(MER status)" || die "cannot read the collector's state (mer status) to check its keys"
+    REPOS="$(MER repo list)" || die "cannot list the collector's repositories (mer repo list) to check its keys"
+  fi
+  if [ ! -f "$DATA/keys/bundle.key" ] && printf '%s\n' "$STATUS" | grep -Eq '^channel [0-9a-f]+: sealed up to [1-9]'; then
+    die "$DATA/keys/bundle.key is missing, but this collector has sealed bundles with it, and vaults refuse bundles signed by a new key. Put the old key back, or move it away on purpose: then run 'mer key gen $DATA/keys/bundle.key' and trust the new public key on every vault"
+  fi
+  if [ ! -d "$DATA/keys/gnupg" ] && printf '%s\n' "$REPOS" | awk '$2 == "apt" { found = 1 } END { exit !found }'; then
+    die "$DATA/keys/gnupg (the apt site key) is missing, but this collector has apt repositories, whose clients trust the old key. Put it back, or make a new one on purpose with 'mer apt keygen --gnupghome $DATA/keys/gnupg' and give apt clients its public part"
+  fi
   if [ ! -f "$DATA/keys/bundle.key" ]; then
     MER key gen "$DATA/keys/bundle.key" >/dev/null
     say "generated the bundle signing key ($DATA/keys/bundle.key)"
@@ -336,7 +366,8 @@ set -e
 # mer rpm sync rocky -p nginx --upstream https://dl.rockylinux.org/pub/rocky/9/BaseOS/x86_64/os/ --upstream https://dl.rockylinux.org/pub/rocky/9/AppStream/x86_64/os/
 
 # Seal one bundle with everything that changed (nothing happens when nothing did).
-mer export seal --key /var/lib/mer/keys/bundle.key
+# The key is <data>/keys/bundle.key.
+mer export seal
 EOF
     chmod 750 "$CONF/sync.sh" && chgrp mer "$CONF/sync.sh"
   fi
@@ -355,6 +386,7 @@ Wants=network-online.target
 User=mer
 Group=mer
 Environment=MER_DATA=$DATA
+Environment=MER_ROLE=collector
 EnvironmentFile=-$CONF/ldap.env
 ExecStart=$LIB/mer serve --listen $PANEL --jobs --files $DATA/files --bundle-key $DATA/keys/bundle.key --apt-gnupghome $DATA/keys/gnupg --quiet
 Restart=on-failure

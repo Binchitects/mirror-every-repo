@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Binchitects/mirror-every-repo"
@@ -54,9 +54,19 @@ ring = "0.17"
 # The same rustls and crypto provider (ring) the rest of the program uses.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 ldap3 = { version = "0.12.1", default-features = false, features = ["sync", "tls-rustls-ring"] }
+# The self-signed certificate `mer run` makes when none is given (ring, as above).
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# Validity dates of that certificate (rcgen uses it already).
+time = "0.3"
 
 ureq = "2"
-tiny_http = { version = "0.12", features = ["ssl-rustls"] }
+# Test servers only (upstream stand-ins in tests); never in the shipped binary.
+tiny_http = "0.12"
+# The HTTP server: HTTP/1 on tokio, TLS through rustls with ring, as above.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "signal", "macros", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 flate2 = "1"
 
 serde = { version = "1", features = ["derive"] }

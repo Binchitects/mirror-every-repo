@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod run;
+
 #[derive(Parser)]
 #[command(name = "mer", version, about = "Package repository mirror for air-gapped networks")]
 struct Cli {
@@ -141,13 +143,30 @@ enum Cmd {
         /// Do not serve the web panel at all.
         #[arg(long, conflicts_with = "admin_listen")]
         no_admin: bool,
+        /// The address package clients use, for example
+        /// https://vault.example:8443. The panel's client setup writes it into
+        /// every line it shows. Default: the address the panel is opened at,
+        /// when it shares the listener with the packages.
+        #[arg(long, value_parser = mer_http::parse_public_url)]
+        public_url: Option<String>,
+        /// What this server is: `collector` (internet side) or `vault` (inside
+        /// the air gap). The panel shows it and words its pages for it.
+        /// Default: guessed from the keys, trust file and bundles it has.
+        #[arg(long, env = "MER_ROLE", value_parser = mer_http::SiteRole::parse)]
+        site_role: Option<mer_http::SiteRole>,
         /// PEM certificate chain. With --tls-key, every listener speaks HTTPS.
         #[arg(long, requires = "tls_key")]
         tls_cert: Option<PathBuf>,
         #[arg(long, requires = "tls_cert")]
         tls_key: Option<PathBuf>,
-        #[arg(long, default_value_t = 8)]
+        /// Requests worked on at once (sending files does not count).
+        #[arg(long, default_value_t = 16)]
         threads: usize,
+        /// Open connections at most per listener (kept within the open-file
+        /// limit). Beyond it, new connections wait and idle ones are closed
+        /// early.
+        #[arg(long, default_value_t = 1024)]
+        max_connections: usize,
         /// Do not print one line per request.
         #[arg(long)]
         quiet: bool,
@@ -167,8 +186,17 @@ enum Cmd {
         #[arg(long, requires = "jobs")]
         apt_gnupghome: Option<PathBuf>,
         #[command(flatten)]
+        clients: ClientArgs,
+        #[command(flatten)]
         ldap: LdapArgs,
     },
+    /// Start a collector or a vault in one step, as the container image
+    /// does: create what is missing under the data directory (database,
+    /// keys, trust file, TLS certificate), then serve the packages and the
+    /// web panel on separate ports, with jobs.
+    Run(run::RunArgs),
+    /// Exit 0 when the server started by `mer run` answers on every listener.
+    Healthcheck,
     /// Users of the web panel.
     User {
         #[command(subcommand)]
@@ -299,6 +327,23 @@ enum OciCmd {
         #[arg(long = "allow-host")]
         allow_hosts: Vec<String>,
     },
+}
+
+/// Who may hold how many connections, and who a request comes from.
+#[derive(clap::Args)]
+struct ClientArgs {
+    /// Open connections at most from one client address (an IPv6 /64), per
+    /// listener. Beyond it, that client's oldest idle connection is closed,
+    /// or the new one refused. Default: a quarter of --max-connections.
+    #[arg(long, env = "MER_MAX_CONNECTIONS_PER_CLIENT")]
+    max_connections_per_client: Option<usize>,
+    /// Proxies in front of this server (addresses or networks,
+    /// comma-separated, as 10.0.0.5 or 172.16.0.0/12). Requests through
+    /// them are taken to come from the client their X-Forwarded-For header
+    /// names, for the sign-in limits, the access log and the traffic page,
+    /// and they are exempt from the limit above.
+    #[arg(long, env = "MER_TRUSTED_PROXIES", value_delimiter = ',', value_parser = mer_http::IpNet::parse)]
+    trusted_proxies: Vec<mer_http::IpNet>,
 }
 
 /// Sign-in to the web panel through an LDAP directory. Local users (made
@@ -679,9 +724,10 @@ enum TokenCmd {
 enum AptCmd {
     /// Create the site signing key that clients will trust.
     Keygen {
-        /// GnuPG home directory to create the key in.
-        #[arg(long, default_value = "/keys/gnupg")]
-        gnupghome: PathBuf,
+        /// GnuPG home directory to create the key in. Default:
+        /// <data>/keys/gnupg (or /keys/gnupg where an older set-up has it).
+        #[arg(long, env = "MER_APT_GNUPGHOME")]
+        gnupghome: Option<PathBuf>,
         #[arg(long, default_value = "mirror-every-repo site key")]
         name: String,
     },
@@ -708,8 +754,9 @@ enum AptCmd {
         /// Public keys of the upstream archive.
         #[arg(long, default_value = "/usr/share/keyrings/debian-archive-keyring.gpg")]
         keyring: PathBuf,
-        #[arg(long, default_value = "/keys/gnupg")]
-        gnupghome: PathBuf,
+        /// GnuPG home of the site key. Default: as for `apt keygen`.
+        #[arg(long, env = "MER_APT_GNUPGHOME")]
+        gnupghome: Option<PathBuf>,
         /// Accept an upstream Release whose Valid-Until has passed.
         #[arg(long)]
         ignore_valid_until: bool,
@@ -755,9 +802,10 @@ enum ExportCmd {
     Seal {
         #[arg(long, default_value = "0000000000000001")]
         channel: String,
-        /// Bundle signing key file.
-        #[arg(long)]
-        key: PathBuf,
+        /// Bundle signing key file. Default: <data>/keys/bundle.key (or
+        /// /keys/bundle.key where an older set-up has it).
+        #[arg(long, env = "MER_BUNDLE_KEY")]
+        key: Option<PathBuf>,
         #[arg(long, default_value = "4M")]
         segment_size: String,
         #[arg(long, default_value_t = 8)]
@@ -1068,9 +1116,206 @@ fn quiet_on_closed_pipe() {
     }
 }
 
+/// What `mer serve` and `mer run` start.
+struct ServeOpts {
+    listen: String,
+    admin_listen: Option<String>,
+    no_admin: bool,
+    public_url: Option<String>,
+    site_role: Option<mer_http::SiteRole>,
+    tls: Option<(Vec<u8>, Vec<u8>)>,
+    threads: usize,
+    max_connections: usize,
+    quiet: bool,
+    jobs: bool,
+    files: Option<PathBuf>,
+    bundle_key: Option<PathBuf>,
+    apt_gnupghome: Option<PathBuf>,
+    clients: ClientArgs,
+    ldap: LdapArgs,
+    /// While no user exists, print a one-time token that creates the first
+    /// administrator from the panel.
+    setup_token: bool,
+    /// Write the addresses listened on here, for `mer healthcheck`.
+    health_file: Option<PathBuf>,
+    /// The self-signed certificate `mer run` made, for the panel's client setup.
+    own_certificate: Option<PathBuf>,
+}
+
+/// Make the directory a key file goes in (such as <data>/keys) if it is
+/// missing, readable by its owner only.
+fn key_dir(file: &Path) -> Result<()> {
+    let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) else { return Ok(()) };
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn read_tls(cert: &Path, key: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((
+        std::fs::read(cert).with_context(|| format!("reading {}", cert.display()))?,
+        std::fs::read(key).with_context(|| format!("reading {}", key.display()))?,
+    ))
+}
+
+/// The same port on loopback when `addr` is "every address".
+fn loopback(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => (std::net::Ipv4Addr::LOCALHOST, addr.port()).into(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => (std::net::Ipv6Addr::LOCALHOST, addr.port()).into(),
+        _ => addr,
+    }
+}
+
+/// Serve until SIGTERM or SIGINT, then stop cleanly.
+fn serve(data: &Path, opts: ServeOpts) -> Result<()> {
+    let ServeOpts { listen, admin_listen, no_admin, public_url, site_role, tls, threads, max_connections, quiet, jobs, files, bundle_key, apt_gnupghome, clients, ldap, setup_token, health_file, own_certificate } = opts;
+    let app = if jobs {
+        if no_admin {
+            bail!("--jobs needs the web panel; drop --no-admin");
+        }
+        // Jobs reach the internet and the file system: never from a panel
+        // that package clients can reach.
+        let panel_addr = admin_listen.as_deref().unwrap_or(&listen);
+        let loopback = panel_addr.starts_with("127.") || panel_addr.starts_with("[::1]") || panel_addr.starts_with("localhost:");
+        if admin_listen.is_none() && !loopback {
+            bail!("--jobs: put the panel on its own listener (--admin-listen 127.0.0.1:8081) or serve on loopback only");
+        }
+        for (what, p) in [("--files", files.as_ref()), ("--bundle-key", bundle_key.as_ref()), ("--apt-gnupghome", apt_gnupghome.as_ref())] {
+            if let Some(p) = p {
+                if !p.exists() {
+                    bail!("{what} {} does not exist", p.display());
+                }
+            }
+        }
+        let exe = std::env::current_exe().context("finding this program")?;
+        let data = std::fs::canonicalize(data).with_context(|| format!("{}", data.display()))?;
+        let cfg = mer_http::jobs::JobsConfig { exe, data, files, bundle_key, apt_gnupghome };
+        mer_http::App::with_jobs(open(&cfg.data)?, cfg)
+    } else {
+        mer_http::App::new(open(data)?)
+    };
+    if let Some(role) = site_role {
+        app.set_site_role(role);
+    }
+    let directory = ldap.config()?;
+    if let Some(cfg) = &directory {
+        println!("sign-in also through LDAP: {}", cfg.describe());
+        if cfg.url.starts_with("ldap://") && !cfg.starttls {
+            println!("note: the LDAP connection is not encrypted, so passwords cross the network in clear (use ldaps:// or --ldap-starttls)");
+        }
+        app.auth().set_directory(std::sync::Arc::new(cfg.clone()));
+    }
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let base = mer_http::ServerConfig {
+        listen,
+        threads,
+        max_connections,
+        access_log: !quiet,
+        packages: true,
+        admin: true,
+        tls,
+        max_connections_per_client: clients.max_connections_per_client,
+        trusted_proxies: clients.trusted_proxies,
+    };
+    let separate_panel = admin_listen.is_some();
+    let main = mer_http::HttpServer::start(
+        app.clone(),
+        mer_http::ServerConfig { admin: !no_admin && !separate_panel, ..base.clone() },
+    )?;
+    println!("packages: {scheme}://{}/<repo>/", main.addr());
+    if let Some(url) = &public_url {
+        println!("clients use: {url}/<repo>/");
+        if !url.starts_with(&format!("{scheme}://")) {
+            println!("note: --public-url is {url} but the server speaks {scheme}; that is right only behind a proxy that changes it");
+        }
+    }
+    app.set_client_address(mer_http::ClientAddress {
+        public_url,
+        packages_port: Some(main.addr().port()),
+        own_certificate: own_certificate.map(|p| p.display().to_string()),
+    });
+    let panel = match admin_listen {
+        Some(addr) => {
+            let s = mer_http::HttpServer::start(
+                app.clone(),
+                mer_http::ServerConfig { listen: addr, packages: false, ..base },
+            )?;
+            println!("web panel: {scheme}://{}/ui/", s.addr());
+            Some(s)
+        }
+        None => {
+            if !no_admin {
+                println!("web panel: {scheme}://{}/ui/", main.addr());
+            }
+            None
+        }
+    };
+    if !no_admin && scheme == "http" {
+        println!("note: the web panel is on plain HTTP, so passwords and sessions are not encrypted on the wire (use --tls-cert and --tls-key)");
+    }
+    if !no_admin && app.auth().needs_setup()? {
+        if setup_token {
+            let token = app.auth().new_setup_token();
+            println!("no user exists yet: open the web panel and create the first administrator with this one-time setup token:");
+            println!("  setup token: {token}");
+            println!("  (it works once, only until an administrator exists; a new one is printed at each start)");
+        } else if directory.is_none() {
+            println!("note: no user exists yet; create the first administrator with `mer user add admin --role admin`");
+        }
+    }
+    if let Some(path) = &health_file {
+        // Where `mer healthcheck` finds this server: one "<scheme> <address>"
+        // line per listener, on loopback when it listens on every address.
+        let mut text = format!("{scheme} {}\n", loopback(main.addr()));
+        if let Some(p) = &panel {
+            text.push_str(&format!("{scheme} {}\n", loopback(p.addr())));
+        }
+        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    }
+    // Stop cleanly when asked (systemctl stop, docker stop, Ctrl-C):
+    // finish what is in progress and write the download counters.
+    let signal = mer_http::wait_for_stop_signal().context("waiting for a stop signal")?;
+    println!("{signal}: stopping");
+    main.stop_accepting();
+    if let Some(p) = &panel {
+        p.stop_accepting();
+    }
+    app.flush_traffic();
+    // Both at once, so a stop stays within the few seconds one takes.
+    let panel = panel.map(|p| std::thread::spawn(move || p.shutdown()));
+    main.shutdown();
+    if let Some(p) = panel {
+        let _ = p.join();
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    // `MER_X=` (as Compose writes `${MX:-}`) means "not set", not "empty".
+    // Set before any thread is started.
+    for (name, value) in std::env::vars_os() {
+        if value.is_empty() && name.to_str().is_some_and(|n| n.starts_with("MER_")) {
+            std::env::remove_var(name);
+        }
+    }
     let cli = Cli::parse();
-    if !matches!(cli.cmd, Cmd::Serve { .. } | Cmd::Import { .. }) {
+    // The image points TMPDIR into the data volume (its root is read-only);
+    // make it, so `docker exec <container> mer ...` works too.
+    if let Some(tmp) = std::env::var_os("TMPDIR") {
+        let _ = std::fs::create_dir_all(tmp);
+    }
+    // In a container `mer run` is the first process, which has to pass on
+    // stop signals and reap orphans; it starts the real server as its child.
+    #[cfg(unix)]
+    if matches!(cli.cmd, Cmd::Run(_)) && std::process::id() == 1 {
+        run::be_init();
+    }
+    if !matches!(cli.cmd, Cmd::Serve { .. } | Cmd::Run(_) | Cmd::Import { .. }) {
         quiet_on_closed_pipe();
     }
     let data = cli.data;
@@ -1081,12 +1326,14 @@ fn main() -> Result<()> {
         }
         Cmd::Key { cmd } => match cmd {
             KeyCmd::Gen { file } => {
+                key_dir(&file)?;
                 let k = KeyPair::generate();
                 k.save(&file)?;
                 println!("{}", k.public());
             }
             KeyCmd::Pub { file } => println!("{}", KeyPair::load(&file)?.public()),
             KeyCmd::Link { file } => {
+                key_dir(&file)?;
                 LinkKey::generate().save(&file)?;
                 println!("link key written to {}", file.display());
             }
@@ -1206,7 +1453,8 @@ fn main() -> Result<()> {
             let st = open(&data)?;
             match cmd {
                 ExportCmd::Seal { channel: ch, key, segment_size, step_window } => {
-                    let key = KeyPair::load(&key)?;
+                    let key = key.unwrap_or_else(|| run::key_path(&data, "bundle.key"));
+                    let key = KeyPair::load(&key).with_context(|| format!("reading the bundle signing key {} (--key)", key.display()))?;
                     let opts = SealOptions {
                         segment_size: u32::try_from(parse_size(&segment_size)?)
                             .map_err(|_| anyhow!("segment size too large"))?,
@@ -1323,6 +1571,7 @@ fn main() -> Result<()> {
         },
         Cmd::Apt { cmd } => match cmd {
             AptCmd::Keygen { gnupghome, name } => {
+                let gnupghome = gnupghome.unwrap_or_else(|| run::key_path(&data, "gnupg"));
                 let key = mer_format_apt::SiteKey::generate(&gnupghome, &name)?;
                 println!("site key created in {}", gnupghome.display());
                 print!("{}", String::from_utf8_lossy(&key.public_armored()?));
@@ -1344,7 +1593,8 @@ fn main() -> Result<()> {
                 let st = open(&data)?;
                 let up = mer_fetch::upstream_with_hosts(&upstream, &allow_hosts)?;
                 note_proxy(&upstream);
-                let site = mer_format_apt::SiteKey::open(&gnupghome)?;
+                let gnupghome = gnupghome.unwrap_or_else(|| run::key_path(&data, "gnupg"));
+                let site = mer_format_apt::SiteKey::open(&gnupghome).with_context(|| format!("the apt site key in {} (--gnupghome)", gnupghome.display()))?;
                 let cfg = mer_format_apt::AptConfig {
                     suite,
                     components,
@@ -1738,82 +1988,19 @@ fn main() -> Result<()> {
                 }
             }
         },
-        Cmd::Serve { listen, admin_listen, no_admin, tls_cert, tls_key, threads, quiet, jobs, files, bundle_key, apt_gnupghome, ldap } => {
-            let app = if jobs {
-                if no_admin {
-                    bail!("--jobs needs the web panel; drop --no-admin");
-                }
-                // Jobs reach the internet and the file system: never from a panel
-                // that package clients can reach.
-                let panel_addr = admin_listen.as_deref().unwrap_or(&listen);
-                let loopback = panel_addr.starts_with("127.") || panel_addr.starts_with("[::1]") || panel_addr.starts_with("localhost:");
-                if admin_listen.is_none() && !loopback {
-                    bail!("--jobs: put the panel on its own listener (--admin-listen 127.0.0.1:8081) or serve on loopback only");
-                }
-                for (what, p) in [("--files", files.as_ref()), ("--bundle-key", bundle_key.as_ref()), ("--apt-gnupghome", apt_gnupghome.as_ref())] {
-                    if let Some(p) = p {
-                        if !p.exists() {
-                            bail!("{what} {} does not exist", p.display());
-                        }
-                    }
-                }
-                let exe = std::env::current_exe().context("finding this program")?;
-                let data = std::fs::canonicalize(&data).with_context(|| format!("{}", data.display()))?;
-                let cfg = mer_http::jobs::JobsConfig { exe, data, files, bundle_key, apt_gnupghome };
-                mer_http::App::with_jobs(open(&cfg.data)?, cfg)
-            } else {
-                mer_http::App::new(open(&data)?)
-            };
-            let directory = ldap.config()?;
-            if let Some(cfg) = &directory {
-                println!("sign-in also through LDAP: {}", cfg.describe());
-                if cfg.url.starts_with("ldap://") && !cfg.starttls {
-                    println!("note: the LDAP connection is not encrypted, so passwords cross the network in clear (use ldaps:// or --ldap-starttls)");
-                }
-                app.auth().set_directory(std::sync::Arc::new(cfg.clone()));
-            }
+        Cmd::Serve { listen, admin_listen, no_admin, public_url, site_role, tls_cert, tls_key, threads, max_connections, quiet, jobs, files, bundle_key, apt_gnupghome, clients, ldap } => {
             let tls = match (tls_cert, tls_key) {
-                (Some(c), Some(k)) => Some((
-                    std::fs::read(&c).with_context(|| format!("reading {}", c.display()))?,
-                    std::fs::read(&k).with_context(|| format!("reading {}", k.display()))?,
-                )),
+                (Some(c), Some(k)) => Some(read_tls(&c, &k)?),
                 _ => None,
             };
-            let scheme = if tls.is_some() { "https" } else { "http" };
-            let base = mer_http::ServerConfig { listen, threads, access_log: !quiet, packages: true, admin: true, tls };
-            let separate_panel = admin_listen.is_some();
-            let main = mer_http::HttpServer::start(
-                app.clone(),
-                mer_http::ServerConfig { admin: !no_admin && !separate_panel, ..base.clone() },
-            )?;
-            println!("packages: {scheme}://{}/<repo>/", main.addr());
-            let panel = match admin_listen {
-                Some(addr) => {
-                    let s = mer_http::HttpServer::start(
-                        app.clone(),
-                        mer_http::ServerConfig { listen: addr, packages: false, ..base },
-                    )?;
-                    println!("web panel: {scheme}://{}/ui/", s.addr());
-                    Some(s)
-                }
-                None => {
-                    if !no_admin {
-                        println!("web panel: {scheme}://{}/ui/", main.addr());
-                    }
-                    None
-                }
-            };
-            if !no_admin && scheme == "http" {
-                println!("note: the web panel is on plain HTTP, so passwords and sessions are not encrypted on the wire (use --tls-cert and --tls-key)");
-            }
-            if !no_admin && directory.is_none() && app.auth().needs_setup()? {
-                println!("note: no user exists yet; create the first administrator with `mer user add admin --role admin`");
-            }
-            if let Some(p) = panel {
-                std::thread::spawn(move || p.wait());
-            }
-            main.wait();
+            let opts = ServeOpts { listen, admin_listen, no_admin, public_url, site_role, tls, threads, max_connections, quiet, jobs, files, bundle_key, apt_gnupghome, clients, ldap, setup_token: false, health_file: Some(run::listeners_file(&data)), own_certificate: None };
+            serve(&data, opts)?;
         }
+        Cmd::Run(args) => {
+            let opts = run::prepare(&data, args)?;
+            serve(&data, opts)?;
+        }
+        Cmd::Healthcheck => run::healthcheck(&data)?,
         Cmd::User { cmd } => {
             let auth = mer_auth::Auth::new(open(&data)?);
             match cmd {

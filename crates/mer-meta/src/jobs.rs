@@ -120,9 +120,15 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// A queued job that has not started can be cancelled here; a running one by its runner.
-    pub fn job_cancel_queued(&self, id: i64, now: i64) -> Result<bool> {
-        Ok(self.c.execute("UPDATE job SET state = 'cancelled', finished_at = ?2 WHERE id = ?1 AND state = 'queued'", params![id, now])? == 1)
+    /// End a job that its runner is not running: one still queued is
+    /// cancelled; one marked running is interrupted (its runner could not
+    /// write its end). Only the runner may call this for a running job.
+    pub fn job_cancel_not_running(&self, id: i64, now: i64) -> Result<bool> {
+        Ok(self.c.execute(
+            "UPDATE job SET state = CASE state WHEN 'queued' THEN 'cancelled' ELSE 'interrupted' END, finished_at = ?2
+             WHERE id = ?1 AND state IN ('queued', 'running')",
+            params![id, now],
+        )? == 1)
     }
 
     /// After a restart, jobs that were running did not finish.
@@ -230,6 +236,24 @@ impl Tx<'_> {
         Ok(self
             .c
             .query_row("SELECT 1 FROM job WHERE kind = ?1 AND target = ?2 AND state IN ('queued', 'running') LIMIT 1", params![kind, target], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// The job of this kind for this target that is still waiting to start.
+    pub fn job_queued(&self, kind: &str, target: &str) -> Result<Option<i64>> {
+        Ok(self
+            .c
+            .query_row("SELECT id FROM job WHERE kind = ?1 AND target = ?2 AND state = 'queued' ORDER BY id LIMIT 1", params![kind, target], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Whether a waiting or running job of this kind has this argument;
+    /// `quoted` is the argument as it stands in the stored JSON list.
+    pub fn job_active_with_arg(&self, kind: &str, quoted: &str) -> Result<bool> {
+        Ok(self
+            .c
+            .query_row("SELECT 1 FROM job WHERE kind = ?1 AND state IN ('queued', 'running') AND instr(args, ?2) > 0 LIMIT 1", params![kind, quoted], |_| Ok(()))
             .optional()?
             .is_some())
     }

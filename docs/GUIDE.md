@@ -38,8 +38,8 @@ On each machine, as root:
 curl -fsSL https://github.com/Binchitects/mirror-every-repo/releases/latest/download/install.sh | bash -s -- collector
 
 # vault (inside the air gap): carry install.sh and the release archive across first
-tar -xzf mer-v1.4.0-linux-x86_64.tar.gz
-bash install.sh vault --binary mer-v1.4.0-linux-x86_64/mer --trust <collector public key>
+tar -xzf mer-v1.5.0-linux-x86_64.tar.gz
+bash install.sh vault --binary mer-v1.5.0-linux-x86_64/mer --trust <collector public key>
 ```
 
 What it sets up:
@@ -53,7 +53,7 @@ What it sets up:
 | Service | `mer-sync.timer` runs `/etc/mer/sync.sh` daily: edit it to say what to mirror | `mer-vault.service` (`mer serve` on port 8443) |
 | First login | | user `admin`, password printed once and kept in `/etc/mer/admin-password` until you delete it |
 
-Options: `--version` picks a release, `--listen` and `--admin-listen` set the vault's addresses, `--no-tls` serves plain HTTP, `--data` moves the data directory, `--no-start` installs without starting. Running the installer again upgrades the program and keeps everything else. `--uninstall` removes the program and services; add `--purge` to delete the data and keys too.
+Options: `--version` picks a release, `--listen` and `--admin-listen` set the vault's addresses, `--public-url` the address package clients use, which the panel's client setup writes into every line (`--hostname` implies `https://<name>:<port of --listen>`; with neither, the panel uses the address it is opened at, or says it is guessing; a re-run keeps the one set before), `--no-tls` serves plain HTTP, `--data` moves the data directory, `--no-start` installs without starting. Running the installer again upgrades the program and keeps everything else. `--uninstall` removes the program and services; add `--purge` to delete the data and keys too.
 
 Exports are written to `/var/lib/mer/outbox`, because the service user cannot write to a disk mounted by root: `sudo mer export media --seq 1 --out /var/lib/mer/outbox/b1`, then copy `b1` to the disk.
 
@@ -61,26 +61,61 @@ The collector honours `HTTPS_PROXY` and `NO_PROXY`; for the timer, add them to `
 
 ### With the container image
 
-```bash
-docker pull ghcr.io/binchitects/mirror-every-repo:1.4.0
-```
-
-The image's entry point is `mer`. It runs as user id 10001 and expects two volumes: `/data` for the store and database, `/keys` for key files.
-
-A long-running container per side, with a shell alias, keeps the rest of this guide short:
+One image serves both sides; `MER_ROLE` says which. Its default command, `mer run`, makes whatever is missing under `/data` on the first start and then serves package clients on port 8443 and the web panel, with jobs, on port 9443:
 
 ```bash
-docker run -d --name mer --restart unless-stopped \
-  -v mer-data:/data -v mer-keys:/keys -v /mnt/usb:/media \
-  -p 8080:8080 -p 9000:9000/udp \
-  --entrypoint sleep ghcr.io/binchitects/mirror-every-repo:1.4.0 infinity
+docker pull ghcr.io/binchitects/mirror-every-repo:latest
 ```
+
+Collector, with the first administrator's password in a file (readable by user id 10001). Create the file before the first start: if it is missing on the host, Docker mounts an empty directory in its place and the start fails with `Is a directory`.
 
 ```bash
-alias mer='docker exec -i mer mer'
+docker run -d --name mer-collector --restart unless-stopped --hostname collector \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -e MER_ROLE=collector -e MER_ADMIN_PASSWORD_FILE=/run/secrets/admin \
+  -v /etc/mer/admin-password:/run/secrets/admin:ro \
+  -v mer-data:/data -v /mnt/usb:/media -p 9443:9443 \
+  ghcr.io/binchitects/mirror-every-repo:latest
+docker logs mer-collector
 ```
 
-On the vault you will later replace `sleep infinity` with `mer serve` (see [Serve clients](#serve-clients)). If you bind-mount host directories instead of named volumes, make them writable by user id 10001.
+Vault, trusting the collector's key, with no password file:
+
+```bash
+docker run -d --name mer-vault --restart unless-stopped --hostname vault \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -e MER_ROLE=vault -e MER_PUBLIC_URL=https://vault:8443 -e MER_TRUST_KEYS=<collector public key> \
+  -v mer-data:/data -v /mnt/usb:/media -p 8443:8443 -p 127.0.0.1:9443:9443 \
+  ghcr.io/binchitects/mirror-every-repo:latest
+docker logs mer-vault          # the setup token
+```
+
+What `mer run` does at each start:
+
+| | Collector | Vault |
+|---|---|---|
+| Database | made in `/data` if missing | the same |
+| Role | written to `/data/role` on the first start; a later start with the other `MER_ROLE` is refused (data from before that file: a directory with sealed bundles is a collector's, one with imported bundles a vault's). To change it on purpose, write the new role into `/data/role` | the same |
+| Keys | bundle signing key `/data/keys/bundle.key` and apt site key `/data/keys/gnupg` made if missing (`MER_BUNDLE_KEY` and `MER_APT_GNUPGHOME` name others; `/keys/bundle.key` and `/keys/gnupg` are used when only they exist, as in release 1.4.0's image); the bundle public key is printed at each start, the apt key's public part is written to `/data/keys/site.asc`. Once a bundle was sealed, a missing bundle key stops the start instead of being made again (vaults would refuse what a new key signs), and so does a missing apt key once an apt repository exists; `MER_NEW_KEYS=true` makes new ones anyway | `/data/trust.txt` written from `MER_TRUST_KEYS` (hex keys, comma-separated, with `MER_TRUST_THRESHOLD`) or copied from a mounted `MER_TRUST_FILE`. Either is written over `trust.txt` at each start, so change keys there, not with `mer key trust`. With neither, the vault starts anyway and prints how to add a key: `docker exec mer-vault mer key trust /data/trust.txt <key>` works without a restart |
+| TLS | a self-signed certificate in `/data/tls` (ECDSA, ten years) for `localhost`, the host name, the host of `MER_PUBLIC_URL`, `MER_TLS_NAMES` (comma-separated) and the loopback addresses; its fingerprint is printed. It is made once: when `MER_PUBLIC_URL` or `MER_TLS_NAMES` later name a host it lacks, the log warns, and clients that use that name refuse it. Delete `/data/tls` to make a new one (clients must then trust the new file). Give your own with `MER_TLS_CERT` and `MER_TLS_KEY`, or set `MER_PLAIN_HTTP=true` behind a TLS proxy, with `MER_TRUSTED_PROXIES` naming it (see [Limits](#limits)) | the same |
+| First administrator | `MER_ADMIN_PASSWORD_FILE` (name `MER_ADMIN_USER`, default `admin`), read only while no user exists | the same; without it, a one-time setup token is printed to the log |
+| Jobs | files for jobs (exports, imports, lockfiles) in `/media` when a volume is mounted there, else `/data/files`; `MER_FILES` picks another | the same |
+
+There is no default password. Without a password file, the log shows a setup token; open `https://<host>:9443/ui/`, enter it, and choose the administrator's name and password. The token works once and only while no user exists, guesses are limited per client address like sign-ins, and it lives in memory only, so a restart before it is used prints a new one. LDAP sign-in takes the same `MER_LDAP_*` variables as `mer serve`.
+
+Other settings: `MER_LISTEN` and `MER_PANEL_LISTEN` (defaults `0.0.0.0:8443` and `0.0.0.0:9443`), `MER_THREADS`, `MER_MAX_CONNECTIONS`, `MER_MAX_CONNECTIONS_PER_CLIENT`, `MER_TRUSTED_PROXIES`, `MER_QUIET=true` (no line per request); every one is also a flag (`mer run --help`). A variable set to nothing (`MER_PUBLIC_URL=`, as Compose writes `${VAR:-}`) counts as not set. The panel is the same on both sides; `MER_ROLE` sets its title and words its Jobs and Transfers pages. Publish the vault's panel port only on an administration address, as above.
+
+The image runs as user id 10001, works with a read-only root file system and no capabilities (`TMPDIR` is `/data/tmp`, also for `docker exec`), and has a `HEALTHCHECK` (`mer healthcheck` asks each listener that `mer run` or `mer serve` wrote to `/data/listeners` for `/healthz`). Give other long-running commands in the image, such as `mer import diode`, `--no-healthcheck`. `docker stop` ends it cleanly: the first process passes SIGTERM (and SIGINT and SIGHUP, which stop it the same way) on to the server, which finishes requests in progress and writes its counters. If you bind-mount host directories, make them writable by user id 10001. The collector honours `HTTPS_PROXY` and `NO_PROXY`.
+
+`deploy/compose-collector.yml` and `deploy/compose-vault.yml` are the same two set-ups for Docker Compose. `bash deploy/demo-image.sh` builds the image and runs both from it, end to end, through the two panels.
+
+Everything else in this guide is a `mer` command. With the containers above, run one with `docker exec -i mer-vault mer <command>`, or set an alias:
+
+```bash
+alias mer='docker exec -i mer-vault mer'
+```
+
+Inside the image the data directory is `/data`, and key files belong in `/data/keys`: `mer export seal` and `mer apt sync` find the collector's keys there without options.
 
 The image for the vault has to reach the vault somehow: export it on the collector side with `docker save` and carry it across with your first media transfer.
 
@@ -88,11 +123,13 @@ The image for the vault has to reach the vault somehow: export it on the collect
 
 Pairing is done once, by hand. It gives the vault the collector's public key, and both ends of a diode a shared link key.
 
+With the container image (`mer run`), the collector's key is made on its first start and its public key is in its log (`bundle public key ...`); give it to the vault as `MER_TRUST_KEYS`, or add it with `mer key trust /data/trust.txt <public key>`. Otherwise, by hand.
+
 On the collector:
 
 ```text
 mer init
-mer key gen /keys/bundle.key        # prints the public key, a 64-character hex string
+mer key gen /data/keys/bundle.key   # prints the public key, a 64-character hex string
 ```
 
 On the vault:
@@ -113,7 +150,7 @@ mer key trust /data/trust.txt <key one> <key two> --threshold 2
 If you use a data diode, create the link key on the collector and carry the file to the vault once:
 
 ```text
-collector$ mer key link /keys/link.key
+collector$ mer key link /data/keys/link.key
 ```
 
 The link key lets the vault ignore every packet that did not come from your collector. Treat it as a secret.
@@ -310,9 +347,9 @@ The collector only connects to the upstream host you name, plus the hosts that u
 
 ## Run it from the web panel
 
-Everything in the two sections above and below can also be done in the web panel's **Jobs** tab: create repositories, say what each mirrors (its *source*), sync, seal a bundle, write it to disk, and on the vault import it.
+Everything in the two sections above and below can also be done in the web panel's **Jobs** tab: create repositories, say what each mirrors (its *source*), sync, seal a bundle, write it to disk, and on the vault import it and retry repositories that wait.
 
-Start the server with jobs enabled. The installer does this for you: the collector's panel listens on `127.0.0.1:8081`, and a vault installed with `--admin-listen` can import.
+Start the server with jobs enabled. The installer does this for you: the collector's panel listens on `127.0.0.1:8081`, and a vault installed with `--admin-listen` can import. A vault installed without `--admin-listen` runs no jobs, because its panel shares the address package clients use; its panel then shows the commands to run on the vault instead (`sudo mer import media`, `sudo mer import retry`).
 
 ```text
 # collector
@@ -324,8 +361,10 @@ mer serve --listen 0.0.0.0:8443 --admin-listen 127.0.0.1:8444 --jobs --files /va
 
 - A job runs `mer` itself with the same options the command line takes, one job at a time. Its output is shown live and kept (the last 256 KiB). A job can be cancelled. Jobs that were running when the server stopped are marked *interrupted*.
 - The source form for each format lists the same options as `mer <format> sync`; the server checks every value before saving it.
+- Sealed bundles are listed, newest first, with the repositories each carries; "Write to disk" on one asks only for a new directory and a volume size. The Transfers page lists them too.
+- On the vault, the Transfers page lists bundles that are partly received (how many segments have arrived, which are still missing), and "Retry waiting repositories" runs `mer import retry` for repositories that wait for room or an earlier bundle. Raising or removing a repository's size limit in its settings does the same by itself for a repository that waits for room.
 - `--files` is the only directory panel users can name files in: lockfiles, `go.sum` files, local Maven repositories and keyrings for sources, the target of an export, the source of an import. Paths are relative to it and cannot lead outside, symbolic links included. Without `--files` those fields are refused.
-- Who can do what: admins create repositories and edit sources; operators run syncs, seals, exports and imports, and cancel jobs; viewers see everything. Every change and every job is in the audit log with the user's name.
+- Who can do what: admins create repositories and edit sources; operators run syncs, seals, exports, imports and retries, and cancel jobs; viewers see everything. Every change and every job is in the audit log with the user's name.
 - **Schedules** run syncs without anyone pressing a button: daily at a time on chosen days, or every so many hours. Each run queues a sync job for each chosen repository (or for every repository with a source), then, if asked, a seal, so the bundle carries what the syncs brought. A repository whose sync is still waiting or running is skipped rather than queued twice. Times are UTC. A run that came due while the server was down happens once when it is back. "Run now" runs a schedule straight away and keeps its next time. Operators manage schedules; scheduled jobs are in the audit log as `schedule <n>`. Writing a bundle to disk stays a step a person takes, since someone has to carry the disk.
 - The installer also sets up `mer-sync.timer`, which runs `/etc/mer/sync.sh` once a day: the command-line way to say what to mirror. As installed, that script only seals. If you schedule from the panel instead, you can turn the timer off with `sudo systemctl disable --now mer-sync.timer`. Both can run side by side: a seal takes only snapshots that are complete, so it never picks up half of a sync that is still running.
 - The newest 500 finished jobs are kept, with their logs; older ones are forgotten. The audit log keeps the record of every job.
@@ -336,7 +375,7 @@ mer serve --listen 0.0.0.0:8443 --admin-listen 127.0.0.1:8444 --jobs --files /va
 ### Seal
 
 ```text
-mer export seal --key /keys/bundle.key
+mer export seal                   # the key: --key, else <data>/keys/bundle.key
 ```
 
 This seals bundle N: everything that changed in any repo since bundle N-1. If nothing changed, it says so and creates nothing. Sealed bundles stay on the collector, so any of them can be exported again later.
@@ -349,7 +388,7 @@ vault$     mer import media /media/bundle-7
 ```
 
 - `--volume-size` is `fat32`, `dvd`, `bd25`, or a size such as `32G`. The bundle is split into volume files of at most that size.
-- Volumes can be imported one medium at a time, in any order. After each one the vault prints which segments are still missing.
+- Volumes can be imported one medium at a time, in any order. After each one the vault prints which segments are still missing; the panel's Transfers page shows the same for every bundle not yet complete.
 - A damaged volume costs only the segments it damaged. Import a second copy and only those are taken from it.
 - The media is never written to.
 
@@ -358,13 +397,13 @@ vault$     mer import media /media/bundle-7
 On the vault, a receiver that keeps running:
 
 ```text
-mer import diode --listen 0.0.0.0:9000 --link-key /keys/link.key
+mer import diode --listen 0.0.0.0:9000 --link-key /data/keys/link.key
 ```
 
 On the collector, for each bundle:
 
 ```text
-mer export diode --seq 7 --to <vault address>:9000 --link-key /keys/link.key --rate-mbit 80 --passes 3
+mer export diode --seq 7 --to <vault address>:9000 --link-key /data/keys/link.key --rate-mbit 80 --passes 3
 ```
 
 - `--rate-mbit` must not exceed what the diode carries. Anything above is lost without notice.
@@ -378,7 +417,7 @@ Bundles do not have to arrive in order. If bundle 7 never arrives and bundle 8 d
 
 ## Review, approve, publish
 
-Imported snapshots are sealed but not visible to clients. In the web panel, the Overview lists what is waiting; "Review changes" shows what publishing would add, update and remove, package by package and then file by file; then approve and publish. "Browse" on the Repositories page lists what a snapshot holds, as packages with their versions or as files, with search. From the command line:
+Imported snapshots are sealed but not visible to clients. In the web panel, the Overview lists what is waiting; "Review changes" shows what publishing would add, update and remove, package by package and then file by file; then approve and publish. "Browse" on the Repositories page lists what a snapshot holds, as packages with their versions or as files, with search: the published snapshot (or the newest, while nothing is published), or any other one chosen in the dialog. From the command line:
 
 ```text
 mer status                    # repos, snapshots, bundles
@@ -393,30 +432,32 @@ If you trust the collector fully and do not want a manual step, import with `--a
 
 ## Serve clients
 
-Run the server on the vault:
+The container image's `mer run` serves already (see [With the container image](#with-the-container-image)); the installer runs `mer serve` as a service. By hand:
 
 ```bash
-docker run -d --name mer --restart unless-stopped \
-  -v mer-data:/data -v mer-keys:/keys -p 8080:8080 -p 8443:8443 \
-  ghcr.io/binchitects/mirror-every-repo:1.4.0 \
-  serve --listen 0.0.0.0:8080 --admin-listen 0.0.0.0:8443 \
-        --tls-cert /keys/tls.crt --tls-key /keys/tls.key
+mer serve --listen 0.0.0.0:8080 --admin-listen 0.0.0.0:8443 --public-url https://vault:8080 \
+          --tls-cert /etc/mer/tls.crt --tls-key /etc/mer/tls.key --site-role vault
 ```
 
 - `--listen` serves package clients. `--admin-listen` puts the web panel on a separate address so that client machines cannot reach it; without it the panel shares the first listener. `--no-admin` turns the panel off.
-- `--tls-cert` and `--tls-key` are PEM files from your internal certificate authority. Without them the server speaks plain HTTP, which also sends panel passwords in the clear.
+- `--public-url` is the address package clients use: scheme, host name and port, nothing else. The panel's "Client setup" writes it into every line it shows. Without it, the panel uses the address it was opened at when it shares the listener with the packages; on a listener of its own it guesses (its host name with the package port) and says so.
+- `--tls-cert` and `--tls-key` are PEM files from your internal certificate authority. The key may be RSA (`RSA PRIVATE KEY`), PKCS#8 (`PRIVATE KEY`) or EC (`EC PRIVATE KEY`), not encrypted. Without them the server speaks plain HTTP, which also sends panel passwords in the clear.
+- `--site-role collector` or `--site-role vault` (or `MER_ROLE`) says what this server is. The panel shows it in its title and top bar, also on the sign-in page, and words the Jobs and Transfers pages for it. Without it the panel guesses from the keys, trust file and bundles it finds. The installer sets it.
+- The server stops cleanly on SIGTERM, SIGINT or SIGHUP (`docker stop`, `systemctl stop`, Ctrl-C): it stops accepting connections, gives requests in progress up to 3 seconds, and writes the download counters. A request still running after that may count a download that is not written.
 - Imports and other `mer` commands can run next to the server on the same data directory (`docker exec mer mer import media ...`).
+- Download counters and wishes (requests for what the vault does not have) are kept in memory and written every 5 seconds and when the server stops; a write that fails loses those seconds. The Wishlist and Traffic pages write them first; the Overview and the charts show what was last written.
+- Clients choose what they ask for, so wishes are bounded: paths longer than 512 bytes are not wishes, one client address adds at most 100 new ones per 5 seconds, and the list holds 20,000 at most. When it is full, the oldest wishes asked for only once make room, then those not asked for in a day; those asked for more often and lately stay, and are always counted.
 
 Client configuration, with `vault:8080` as the package listener:
 
 | Client | Configuration |
 |---|---|
-| apt | `deb [signed-by=/etc/apt/keyrings/site.asc] https://vault:8080/debian bookworm main`. Get the key once from `https://vault:8080/debian/keys/site.asc` or by hand. |
+| apt | `deb [signed-by=/etc/apt/keyrings/site.asc] https://vault:8080/debian bookworm main`, with the suites and components the repository holds. Get the key once from `https://vault:8080/debian/keys/site.asc` (`curl`, or `/usr/lib/apt/apt-helper download-file <url> <file>` where curl is missing) or by hand. |
 | dnf, yum | A `.repo` file with `baseurl=https://vault:8080/rocky/`, `gpgcheck=1` and the distribution key. Install with `--disablerepo='*' --enablerepo=vault`, or disable the other repositories. |
 | composer | `composer config -g repo.packagist composer https://vault:8443/php/` (with `composer config -g secure-http false` if the vault is on plain HTTP). |
 | gem | `gem install --clear-sources --source https://vault:8443/gems/ <gem>`, or for good `gem sources --remove https://rubygems.org/ --add https://vault:8443/gems/` |
 | bundle | `source "https://vault:8443/gems/"` in the Gemfile, or without changing Gemfiles `bundle config set --global mirror.https://rubygems.org https://vault:8443/gems/` |
-| apk | `/etc/apk/repositories` with `https://vault:8080/alpine/main` (and `.../community`) and nothing else. The keys the client has already check the index. |
+| apk | `/etc/apk/repositories` with one line per Alpine repository mirrored, such as `https://vault:8080/alpine/main` and `.../community`, and nothing else. The keys the client has already check the index. |
 | pip | `pip install --index-url https://vault:8080/pypi/simple/ <package>`, or `index-url` in `pip.conf`. |
 | npm | `npm config set registry https://vault:8080/npm/`. Use `npm install --no-audit`: the vault has no audit service. |
 | dotnet | `dotnet nuget add source https://vault:8080/nuget/v3/index.json --name vault`, and remove the default source. Restore works; searching for packages does not. |
@@ -429,9 +470,33 @@ Client configuration, with `vault:8080` as the package listener:
 
 On plain HTTP, clients need to be told to accept it: `--trusted-host vault` for pip, `--allow-insecure-connections` for the dotnet source, `insecure-registries` in Docker's `daemon.json`. apt, npm, cargo, go and helm accept `http://` URLs as they are (go then cannot send a token; see below).
 
-The panel's "Client setup" button shows these lines for each repo with your address filled in.
+The panel's "Client setup" button shows these lines for each repo with the `--public-url` address filled in, ready to paste: for apt the suites and components, and for apk the repositories, that the published snapshot holds (until something is published, it leaves them for you to fill in). For a private repo, paste a token into the dialog and it is written into the lines too (it stays in the page). Over HTTPS, the apt, apk and pip lines start with how to trust the server's certificate; with the one `mer run` made, they name its file (`/data/tls/cert.pem`), whose SHA-256 fingerprint the server printed when it made it. Copy the certificate from the server itself (by hand, or over `scp`) and compare its fingerprint (`openssl x509 -noout -fingerprint -sha256 -in cert.pem`); never fetch it with certificate checks turned off (`curl -k`), which would trust whoever answered. On a collector the lines say "this server": its packages are there to try, clients belong on the vault.
 
-`/healthz` answers `ok` for load balancers and monitors. `/metrics` exposes Prometheus metrics.
+`/healthz` answers `ok` for load balancers and monitors (requests for it from the machine itself, as `mer healthcheck` makes, are not in the access log). `/metrics` exposes Prometheus metrics. Private repositories appear in `/metrics`, and in the list at `/` on a listener without the panel, only for a signed-in panel user or a token that reads them. Asking for one by name still tells that it exists (401 rather than 404): clients such as docker, mvn and dnf send their token only after a 401.
+
+Requests the server cannot read (bad syntax, such as a raw backtick in the path, or headers over the limits below) are answered 400 or 431 before any handler sees them, so they are not in the access log; `mer_http_refused_requests_total` in `/metrics` counts them. Requests closed for being too slow are counted nowhere.
+
+Everything served from a repository carries `Content-Security-Policy: sandbox allow-downloads`: a mirrored HTML page opened in a browser cannot run script as this server, where the panel and its sessions live, but its file links still download when clicked.
+
+### Limits
+
+The server is built to stay up under clients that misbehave, signed in or not:
+
+| What | Limit |
+|---|---|
+| Request headers | 64 KiB and 100 lines, sent within 20 seconds (431 or the connection is closed) |
+| Request body | 64 KiB for the panel's API, sent within 30 seconds. Nothing else takes a body, so elsewhere up to 1 MiB is read and dropped (the answer is what the path gives without one: 405 for a package file). A larger stated length gets 413 without being read |
+| Idle connection | closed when no complete request arrives within 20 seconds, also between requests on a kept-alive connection; after 2 seconds when fewer than a tenth of the connection slots are free. A TLS handshake has 10 seconds, or 2 when slots are short |
+| Stalled download | closed after 60 seconds in which the client read nothing; while fewer than a tenth of the slots are free, also when it took less than 16 KiB/s over 30 seconds |
+| Connections | `--max-connections` per listener (default 1024), lowered to fit the open-file limit, which the server raises to its hard maximum first. More wait in the kernel's queue until one closes |
+| Connections per client | `--max-connections-per-client` per listener and client address, an IPv6 /64 counting as one (default: a quarter of `--max-connections`). Beyond it, that client's own connection idle the longest is closed to make room, or, if none is idle, the new one is closed unanswered. Raise it for many clients behind one NAT address |
+| Work at once | `--threads` requests worked on at once (default 16). Sending a file does not hold one, so slow downloads never block other clients |
+
+**Behind a proxy.** Every client of a reverse proxy (or of a TLS proxy in front of `MER_PLAIN_HTTP`) reaches the server from the proxy's address. Name the proxy with `--trusted-proxies` (`MER_TRUSTED_PROXIES`; addresses or networks, comma-separated, such as `10.0.0.5` or `172.16.0.0/12`): requests from it are then taken to come from the last address in their `X-Forwarded-For` header that is not itself a trusted proxy, for the sign-in limits, the access log and the Traffic page, and the proxy is exempt from the per-client connection limit. Without it, one client's wrong passwords lock out every user behind the same proxy, and the proxy's connections count as one client's. nginx, HAProxy, Traefik and Caddy add the header (`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` in nginx). Never list an address that clients can connect from directly.
+
+The same holds for a port Docker publishes on loopback, as `compose-vault.yml` does for the panel: Docker's port proxy connects from the bridge's gateway address, so every browser on that host is one client, and there is no header to tell them apart. Only people who can log in to the host reach that port; if one of them guesses passwords, the others wait for the lockout to pass (a minute per user name).
+
+To check a build against the attacks these limits answer, run `scripts/attack.sh --binary <mer>`; it starts a throwaway server in Docker, attacks it and prints what it measured.
 
 ## Access control
 
@@ -441,17 +506,22 @@ The panel's "Client setup" button shows these lines for each repo with your addr
 mer user add admin --role admin       # the first user must be an admin; prints a password once
 mer user add olga --role operator
 mer user list
-mer user passwd olga                  # new generated password; ends her sessions
+mer user passwd olga                  # new generated password; ends her sessions (or "Set password" on the panel's Access page)
 mer user disable olga
 ```
 
 | Role | Can |
 |---|---|
 | viewer | See everything in the panel |
-| operator | Also approve, reject, publish, roll back, run garbage collection |
-| admin | Also manage users, tokens and repository settings |
+| operator | Also approve, reject, publish, roll back, import and retry (where jobs run) |
+| admin | Also manage users (and set another local user's password), tokens and repository settings, and run garbage collection |
 
-Add `--password-stdin` to supply a password instead of having one generated. Five wrong passwords lock a user name for a minute. Every sign-in and every change is in the audit log with the user's name.
+Add `--password-stdin` to supply a password instead of having one generated. Every sign-in and every change is in the audit log with the user's name. Sign-in is protected against guessing and floods:
+
+- Five wrong passwords for one user name from one client address make that pair wait a minute. Others, including the real user at another address, can still sign in.
+- Each client address may try 10 times at once, then once every 6 seconds (an IPv6 /64 counts as one address). A sign-in that works is not counted. Beyond that the answer is 429 before any password is checked.
+- Names longer than 64 characters and passwords longer than 1024 are refused unchecked.
+- Only a few passwords are checked at a time (up to 4, by CPU count), each in memory kept for the next one; a sign-in that waits more than 3 seconds for its turn gets 503.
 
 ### Sign in through a company directory (LDAP)
 
@@ -499,11 +569,11 @@ A token without `--repo` is valid for every repo. Clients send the token as a pa
 
 | Client | Where the token goes |
 |---|---|
-| apt | `/etc/apt/auth.conf.d/vault.conf`: `machine https://vault:8080 login apt password <token>` |
+| apt | `/etc/apt/auth.conf.d/vault.conf` (mode 600): `machine https://vault:8080/debian/ login any password <token>`. The site key too needs it: `curl -u any:<token> -o /etc/apt/keyrings/site.asc https://vault:8080/debian/keys/site.asc` |
 | dnf, yum | `username=any` and `password=<token>` in the `.repo` file |
 | apk | In the repository line: `https://any:<token>@vault:8080/alpine/main` |
 | bundle | `bundle config set --global https://vault:8443/gems/ any:<token>` |
-| composer | `composer config -g http-basic.vault any <token>` |
+| composer | `composer config -g http-basic.vault:8443 any <token>` (the host name with the port, unless it is 80 or 443) |
 | gem | The token in the source URL: `--source https://any:<token>@vault:8443/gems/` |
 | pip | `index-url = https://token:<token>@vault:8080/pypi/simple/` |
 | npm | `.npmrc`: `//vault:8080/npm/:_authToken=<token>` |
@@ -525,7 +595,7 @@ mer audit                        # recent audit entries, and a check of the whol
 mer fsck --deep                  # re-hash every stored file against its digest
 ```
 
-**Wishlist.** Requests for packages, projects or images that are not mirrored are counted. Use the list to decide what to add to the next sync: the panel's Wishlist page shows, for each item, what to add on the collector (for example `--requirement=django`), in the same words as the repository's source in the Jobs tab and the sync command. "Download as text" gives the whole list as a file to carry across. (apt clients do not ask the server for packages missing from the index, so apt wishes do not appear.)
+**Wishlist.** Requests for packages, projects or images that are not mirrored are counted. Use the list to decide what to add to the next sync: the panel's Wishlist page shows, for each item, what to add on the collector (for example `--requirement=django`), in the same words as the repository's source in the Jobs tab and the sync command. "Download as text" gives the whole list as a file to carry across. `mer wishlist` reads what the server has written, so a request shows up there up to 5 seconds after it was made. (apt clients do not ask the server for packages missing from the index, so apt wishes do not appear.)
 
 **Dashboards.** The Overview and Traffic pages chart downloads, data sent, requests for missing items and storage over 24 hours, 7 days, 30 days or a year. The values are kept per hour in the database.
 
@@ -546,22 +616,35 @@ mer compact debian 12            # forget snapshots older than 12; they can no l
 mer gc --grace-hours 24          # delete content nothing refers to any more
 ```
 
-Garbage collection only removes content that has been unreferenced for the grace period. Keep the default unless you are sure no import or sync is running.
+Garbage collection only removes content that has been unreferenced for the grace period. Keep the default unless you are sure no import or sync is running. In the panel, admins find it under "Maintenance" on the Overview ("Free space…"), always with the 24-hour grace; where the server runs jobs it is a job, queued after the jobs before it.
 
-**Backups.** Everything is in the data directory. Stop the container, copy the volume, start it again. The key files in `/keys` are small and should be backed up separately and kept offline.
+**Backups.** Everything is in the data directory. Stop the container, copy the volume, start it again. The collector's keys (`/data/keys`) are small; also back them up separately and keep them offline. A collector whose bundle key is lost needs every vault to trust a new one.
 
-**Upgrades.** Pull the new image and restart. The database is upgraded in place on first start. Upgrade the vault before the collector if a release changes the bundle format; the changelog says when that is the case. Back up first.
+**Upgrades.** Pull the new image and start a new container on the same volumes. The database is upgraded in place on first start. Upgrade the vault before the collector if a release changes the bundle format; the changelog says when that is the case. Back up first.
+
+From release 1.4.0's image, where containers ran `mer serve` or `sleep infinity` with `--entrypoint` and kept keys in a `/keys` volume:
+
+- Run `mer run` (the default command) with `MER_ROLE`, and keep mounting the `/keys` volume: the collector then uses `/keys/bundle.key` and `/keys/gnupg` as they are, so vaults and apt clients keep trusting it. Or copy both into `/data/keys` once, or name them with `MER_BUNDLE_KEY` and `MER_APT_GNUPGHOME`. It never makes a new key while bundles sealed with the old one exist.
+- A container that still runs something else with `--entrypoint` (such as `sleep infinity` for `docker exec`, or `mer import diode`) needs `--no-healthcheck`: the image's health check looks for the listeners of `mer run` and would mark it unhealthy.
+- Keep `MER_ROLE` right: a vault's data started as a collector, or the other way round, is refused.
+- Clients move. 1.4.0's guide ran `mer serve` with packages on 8080 (HTTPS with your certificate from `/keys`, else plain HTTP) and the panel on 8443 with `--admin-listen`, else on 8080 too; `mer run` serves packages over HTTPS on 8443 and the panel on 9443, with a self-signed certificate it makes in `/data/tls` on the first start. Point every client at `https://<host>:8443/<repo>/` and give it `/data/tls/cert.pem` to trust (the panel's "Client setup" shows how for each format). To keep the old addresses instead, set `MER_LISTEN=0.0.0.0:8080` and `MER_PANEL_LISTEN=0.0.0.0:8443`, and either `MER_TLS_CERT` and `MER_TLS_KEY` naming your certificate or `MER_PLAIN_HTTP=true`; plain HTTP covers the panel too, so then keep it to a trusted network or put a TLS proxy in front.
+- If a first start stopped because a key was missing, nothing was made: mount the old keys and start again. A start that finds two different keys of one name, in `/data/keys` and in `/keys`, stops and says which; name the one vaults and apt clients trust with `MER_BUNDLE_KEY` or `MER_APT_GNUPGHOME`, or move the other away.
 
 ## Troubleshooting
 
 | What you see | What it means | What to do |
 |---|---|---|
+| Container `unhealthy` | `mer healthcheck` got no `200` from `/healthz` on a listener `mer run` wrote to `/data/listeners` | `docker logs`; `docker exec <container> mer healthcheck` says which listener. A container that does not run `mer run` (its `--entrypoint` was changed) needs `--no-healthcheck` |
+| `this data directory belongs to a vault` (or a collector) at start | `MER_ROLE` names the other role than the data was made for | Fix `MER_ROLE`; to change the role on purpose, write it into `/data/role` |
+| `the bundle signing key ... is missing, but this collector has sealed bundles` | The key used so far is not where the collector looks, often after moving from a `/keys` volume | Mount the old key, or name it with `MER_BUNDLE_KEY`; only if it is lost for good, set `MER_NEW_KEYS=true` and trust the new public key on every vault |
+| A client is refused or cut off at once, and the log says `refusing connections from` | That address holds `--max-connections-per-client` connections already | Name a proxy in front with `--trusted-proxies`, or raise the limit for a NAT address |
+| Lost the setup token | It is printed at each start while no user exists | `docker restart` and read the new one from `docker logs`, or set `MER_ADMIN_PASSWORD_FILE` |
 | Repo state `incomplete` | Its changes arrived but some content did not (an earlier bundle is missing) | Re-export and import the bundle named in the detail |
 | Repo state `waiting_base` | The vault is more than 8 bundles behind for this repo | Import the missing bundles, oldest first |
-| Repo state `quota_blocked` | The snapshot would exceed the repo's quota | Raise the quota or compact, then `mer import retry` |
+| Repo state `quota_blocked` | The snapshot would exceed the repo's quota | Raise the quota or compact, then `mer import retry` (in a panel that runs jobs, raising the limit retries by itself; otherwise "Retry" on the Transfers page shows the command) |
 | Repo state `diverged` | The vault's history for this repo differs from the collector's | Do not force it. Check whether the repo was changed on the vault, or whether two collectors use one channel |
 | `a different bundle is already recorded for seq N` | Two different signed bundles claim the same number | Stop. One collector data directory was restored from an old backup or duplicated |
-| `signature check failed` on import | The bundle was not signed by a key in the trust file | Check `trust.txt` against the collector's `mer key pub /keys/bundle.key` |
+| `signature check failed` on import | The bundle was not signed by a key in the trust file | Check `trust.txt` against the collector's `mer key pub /data/keys/bundle.key` (the key it prints at each start) |
 | apt: `NO_PUBKEY` | The client does not have the site key | Install `keys/site.asc` and reference it with `signed-by=` |
 | `401` from a client | The repo is private and the token is missing, wrong or revoked | See [Private repositories](#private-repositories) |
 | docker: `server gave HTTP response to HTTPS client` | Docker expects TLS | Serve with TLS, or list the vault under `insecure-registries` |

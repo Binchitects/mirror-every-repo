@@ -2,6 +2,98 @@
 
 All notable changes to this project are recorded here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+## [1.5.0] - 2026-12-11
+
+### Security
+
+Release 1.4.0 could be taken down by any client that can reach it, without signing in. All of these are fixed, and `scripts/attack.sh` repeats each attack against a server and checks that it stays up:
+
+- A request stating a body of 2^40 bytes ended the process. Bodies are now capped: 64 KiB for the panel's API; elsewhere nothing takes a body, so up to 1 MiB is read and dropped, never kept (a thousand unfinished 1 MiB bodies would otherwise hold over a gigabyte); a larger stated length gets 413 without being read.
+- About 500 idle connections exhausted the open-file limit and stopped the listener for good. Connections are capped (`--max-connections`, within the open-file limit, which is raised to its hard maximum); beyond the cap new ones wait, idle ones are closed after 20 seconds, or 2 seconds when the server is crowded (TLS handshakes after 10, or 2), and the listener never stops.
+- One client address may hold a quarter of the connections (`--max-connections-per-client`; an IPv6 /64 counts as one address). Beyond that its own connection idle the longest is closed to make room, or the new one is refused. Without this, one client reading each download a little now and then held every slot, and no one else could connect.
+- Eight downloads whose clients stopped reading blocked every other request. Files are now sent a chunk at a time without holding a thread; a download with no progress for 60 seconds is closed, and while the server is crowded also one slower than 16 KiB/s over 30 seconds.
+- With TLS, a ClientHello followed by close_notify kept a core busy for good (RUSTSEC-2024-0336, in rustls 0.20).
+- One header line of hundreds of MiB was read into memory. Headers are limited to 64 KiB and 100 lines, sent within 20 seconds.
+- Failed sign-ins each hashed a password with a fresh 19 MiB buffer, and five failures from anyone locked a user out. Attempts are now limited per client address before any hashing, a lockout applies to one name from one address, a few hashes run at a time in buffers that are reused, and names over 64 characters or passwords over 1024 are refused unchecked (and do not bloat the audit log). When the tables of attempts and lockouts are full (10,000 entries), entries that hold nothing back any more are dropped first; before, any flood of addresses cleared every lockout.
+- A mirrored HTML page opened in a browser ran its script with the panel's origin. Everything served from a repository now carries `Content-Security-Policy: sandbox allow-downloads` (file links on mirrored pages, such as pip's simple pages, still download when clicked).
+- `/metrics` and the repository list at `/` named private repositories to anyone. They are now listed only for a signed-in user or a token that reads them. Asking for a private repository by name still answers 401 where an unknown one answers 404: docker, mvn and dnf send their token only after a 401.
+- The limits per client address need the real client: behind a reverse proxy every client has the proxy's address, and a few wrong passwords would lock every user out. `--trusted-proxies` (`MER_TRUSTED_PROXIES`) names the proxies; the client is then taken from `X-Forwarded-For`, for the sign-in limits, the access log and the Traffic page. Bytes that are not text, written by the client before the address its proxy appends, do not hide that address. A port Docker publishes on loopback (the panel in `compose-vault.yml`) still shows every browser on that host as one address.
+- Requests for ever new missing paths filled the disk with wishes. The wishlist now holds 20,000 at most, the oldest wishes asked for only once making room for new ones, then those not asked for in a day (so made-up paths asked for twice keep new wishes out for a day at most); one client address adds at most 100 new wishes per 5 seconds, and paths over 512 bytes are not wishes.
+- A TLS key in SEC1 form (`EC PRIVATE KEY`) crashed `mer serve` at start. RSA, PKCS#8 and SEC1 keys are accepted.
+
+### Upgrading
+
+No database or bundle format change: the schema stays at version 5, and the collector and the vault can be upgraded in either order (a 1.4.0 vault imports bundles sealed by 1.5.0).
+
+- **Installer**: run `install.sh` again with the new release. It keeps the keys, the trust file, the TLS certificate, the users and an existing `sync.sh`. On a collector whose bundle key or apt site key is missing although bundles were sealed or apt repositories exist, it stops instead of making a new key.
+- **Image**: the default command is now `mer run` (it was `--help`). Containers started with a command of their own, such as `serve ...`, run as before. For `mer run`, set `MER_ROLE` and keep mounting the old `/keys` volume: when only they exist, `/keys/bundle.key` and `/keys/gnupg` are used as they are, so vaults and apt clients keep trusting the collector (or name them with `MER_BUNDLE_KEY` and `MER_APT_GNUPGHOME`). It never makes a new bundle key once bundles were sealed, nor a new apt site key once an apt repository exists: it stops, makes nothing and says what to mount (`MER_NEW_KEYS=true` makes new ones on purpose). Two different keys of one name in `/data/keys` and `/keys` stop the start.
+- **Addresses with `mer run`**: packages on HTTPS port 8443 and the panel on 9443, with a self-signed certificate made in `/data/tls`; 1.4.0's guide served packages on 8080 and the panel on 8443 with `--admin-listen`, else on 8080 too. Point clients at `https://<host>:8443/<repo>/` and have them trust `/data/tls/cert.pem`, or keep the old addresses with `MER_LISTEN` and `MER_PANEL_LISTEN`, and your certificate in `MER_TLS_CERT` and `MER_TLS_KEY` or `MER_PLAIN_HTTP=true` for plain HTTP (the panel always has a listener of its own under `mer run`).
+- **Health check**: the image now has one. A long-running container that runs neither `mer run` nor `mer serve` (such as `sleep infinity` for `docker exec`, or `mer import diode`) needs `--no-healthcheck`, or it is marked unhealthy.
+- **Behind a reverse proxy**, name it with `--trusted-proxies`: otherwise all clients count as the proxy's one address, which may hold only a quarter of the connections.
+- Garbage collection from the panel is for admins only (it was for operators).
+
+The guide's "Upgrades" has the details.
+
+### Added
+
+- One image for both sides. `mer run` (the image's default command) starts a collector or a vault from `MER_ROLE` and other `MER_*` variables or flags, and makes what is missing under `/data`: the database; on the collector the bundle signing key and the apt site key, whose public parts it prints; on the vault the trust file, from `MER_TRUST_KEYS` or a mounted `MER_TRUST_FILE` (or it says how to add a key later); a self-signed TLS certificate unless one is given or `MER_PLAIN_HTTP` is set; the first administrator from `MER_ADMIN_PASSWORD_FILE`. Packages are served on port 8443 and the panel, with jobs, on 9443; jobs use `/media` when a volume is mounted there. There is no default password.
+- Without a password file, `mer run` prints a one-time setup token. The panel's first-run screen asks for it to create the first administrator; it works once, only while no user exists, and guesses are limited per client address like sign-ins.
+- `mer healthcheck`, used by the image's `HEALTHCHECK`: asks every listener `mer run` started for `/healthz`.
+- `mer run` writes its role to `/data/role` and refuses to start the data as the other role later (data from before: sealed bundles mean a collector, imported ones a vault), so a typo in `MER_ROLE` cannot give a vault's data a signing key and a jobs panel.
+- `mer run` warns when `MER_PUBLIC_URL` or `MER_TLS_NAMES` name a host its own certificate lacks (it is never made again by itself, since clients trust that file).
+- `MER_*` variables set to nothing count as not set, so the Compose form `${VAR:-}` works for every one.
+- The image sets `TMPDIR=/data/tmp`, so `docker exec <container> mer ...` works on a read-only root file system. `mer export seal` and `mer apt sync` (and `apt keygen`) find the keys in `<data>/keys` without options (or in `/keys`, where 1.4.0 kept them), or where `MER_BUNDLE_KEY` and `MER_APT_GNUPGHOME` say, as `mer run` does; in 1.4.0 they defaulted to `/keys/gnupg` and needed `--key`.
+- As the first process of a container, `mer run` passes stop signals on to the server and reaps orphaned processes, so `docker stop` ends it cleanly with exit code 0. The image works with a read-only root file system and no capabilities (temporary files go under `/data/tmp`).
+- `deploy/compose-collector.yml` and `deploy/compose-vault.yml`; `deploy/demo-image.sh` starts both roles from one built image, hardened, and runs the pipeline through both panels to a stock pip on a machine with no internet.
+- `mer serve --site-role collector|vault` (or `MER_ROLE`): what this server is. The panel shows "Collector" or "Air-gapped vault" in its title and top bar, also on the sign-in page, and no longer has to guess. `install.sh` sets it for both roles.
+- `mer serve --public-url`: the address package clients use. The web panel's client setup writes it into every line; without it the panel uses its own address when it shares the listener with the packages, and otherwise says that the address is a guess. `install.sh` sets it from `--public-url` or `--hostname`, and keeps it when run again.
+- Client setup for a private repository has a field for a token, which is written into the lines (it stays in the page).
+- Web panel, without a shell on the vault or collector:
+  - Retry of repositories that wait for room or an earlier bundle (`mer import retry`), on the Transfers page and the Overview, as a job (operators). Raising or removing the size limit of a repository that waits for room retries by itself; on a server without jobs the panel says which command to run.
+  - The Transfers page lists bundles partly received on the vault: segments arrived, segments still missing, when the last one came.
+  - Sealed bundles are listed, newest first, with the repositories each carries, and written to disk from the list ("Write to disk") instead of by typing a number. Exports name the channel, so bundles of other channels can be written too.
+  - "Free space…" (garbage collection) for admins, with a confirmation; a job where the server runs jobs.
+  - Admins set the password of another local user ("Set password"); it ends that user's sessions.
+  - Browse shows any snapshot, chosen in the dialog.
+  - A vault that runs no jobs says how to import and retry on its command line and how to let the panel do it (`--admin-listen`), instead of the collector's command.
+
+### Changed
+
+- The HTTP server is now hyper on tokio, with TLS through rustls 0.23 (ring), replacing tiny_http and rustls 0.20. Request handlers are unchanged and synchronous. `TCP_NODELAY` is set, which removes a 40 ms wait per request on kept-alive connections. Download counters are written by a background thread instead of on a request.
+- Files are sent from a few reused 256 KiB buffers instead of a new one per chunk. The static (musl) release binary had mapped a fresh buffer each time and taken a page fault per 4 KiB sent: with 8 clients on loopback it now sends about 15 GiB/s instead of 5, at 0.4 instead of 1.1 CPU seconds per GiB (the glibc build in the image is unchanged, about 20 GiB/s).
+- `mer serve` stops cleanly on SIGTERM, SIGINT and SIGHUP: `docker stop` and `systemctl stop` finish within seconds (requests in progress get up to 3, on both listeners at once) instead of ending in SIGKILL, and the download counters are written.
+- `--threads` now counts requests worked on at once, not connections; the default is 16 (was 8). New option `--max-connections` (default 1024).
+- Requests other than GET and HEAD to a package path go to the format's handler, with the query string; none takes one yet, so they are refused as before, but after the repository is looked up and its token checked: 405 for a repository that exists and the client may read, otherwise 404 or 401 as for GET (`POST /v2/` gives a registry error in JSON). A body sent with them is read and dropped.
+- Requests the server cannot read are answered by the HTTP layer: 400 for bad syntax (now also a raw backtick in the path, which got 404; raw UTF-8 paths and header values now work instead of dropping the connection) and 431 for headers over the limits. They reach no handler, so they are not in the access log; `mer_http_refused_requests_total` in `/metrics` counts them.
+- Faster under load. Reads of the database use a pool of read-only connections, so package requests no longer queue behind each other, behind the web panel or behind writes. Requests for missing items (wishes) are counted in memory and written with the download counters, at most 5 seconds later (and on a clean stop), instead of one synchronous write each. Download counters are written early when 5,000 files wait (was 500). The Overview counts wishes instead of listing them, reuses its check of the audit chain until a row is added (the Audit log page always checks it in full), and the charts record sizes at most once a minute; the Overview and the charts no longer write anything. On a vault of 10,000 files on one machine: 13,500 to 155,700 requests per second at 32 connections; with 8 clients asking for missing files at the same time, 150 to 69,600 (missing files 148 to 66,700); with two clients polling the panel, 3,100 to 127,900, and the panel itself 152 to 610 calls per second.
+- Garbage collection from the panel's API is for admins (it was for operators), is audited with the user's name, and keeps at least an hour of grace.
+- Changing your own password through `users/<name>` is refused: it goes through "Change my password", which asks for the current one.
+- Browsing a snapshot that does not exist answers 404 instead of an empty listing.
+- The panel's session cookie is named after the port the browser uses (`mer_session_9443`), since browsers share cookies between the ports of one host: signing in to a collector's panel signed the browser out of a vault's panel on the same host. A cookie from before still works until it expires; signing out clears both.
+- `install.sh` on a collector stops instead of making a new bundle key when the old one is missing but bundles were sealed, and likewise for the apt site key and apt repositories. The `sync.sh` it writes seals with `mer export seal` and no `--key`, so it finds the key under `--data`, wherever that is (an existing `sync.sh` is kept as it is).
+
+### Fixed
+
+- Client setup:
+  - With `--admin-listen`, the lines pointed clients at the panel's address, which serves no packages.
+  - apt always showed `bookworm main` and apk always `main` and `community`. They now show the suites and components, or the Alpine repositories, that the published snapshot holds.
+  - Over HTTPS, the apt, apk and pip lines now start with how to trust the server's certificate (apt: `Acquire::https::CAInfo`; apk: appended to Alpine's CA bundle; pip: `--cert`), naming the file `mer run` made (`/data/tls/cert.pem`); before, a stock pip failed with CERTIFICATE_VERIFY_FAILED.
+  - On a collector the lines say "this server", not "the vault".
+  - Private repositories: the apt site key download had no token; the Maven password showed `&lt;token&gt;`; the Composer credentials were keyed by the host name without the port, which Composer does not match; the apk token was only in the `main` line.
+- Web panel:
+  - Reviewing a snapshot that changes files but no packages showed `[object HTMLDivElement]` instead of the files.
+  - A negative or zero size limit removed the limit; it is now refused. Saving the settings without touching the limit leaves it as it was.
+  - A schedule with no repository ticked was saved as "every repository".
+  - A value the server refused closed the dialog and lost what was typed; the dialog now stays open with the message.
+  - While a job runs, refreshing the Jobs page no longer empties the export and import fields or takes the focus away.
+  - Jobs can be opened with the keyboard.
+  - Browse listed versions in path order and called the ones left out "older".
+  - A job left marked running (its end could not be written, for example on a full disk) made every schedule skip its repository until a restart; after a crash, a schedule could skip one run before the runner tidied up. The runner writes the end again before the next job, a cancel ends such a job, and jobs left from a crash are tidied before the schedules start.
+  - The Jobs page follows the server's role: a collector does not offer the import from disk, a vault not the sources, syncs and schedules.
+  - The Overview's request count says it includes the panel; spacing under tables and next to "Publish without review"; a favicon, so browsers do not ask for `/favicon.ico` and get 404.
+
 ## [1.4.0] - 2026-11-27
 
 ### Formats

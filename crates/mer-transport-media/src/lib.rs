@@ -165,9 +165,9 @@ pub fn write_volumes(src: &dyn SegmentSource, out_dir: &Path, volume_size: u64) 
         drop(file);
         std::fs::rename(&part, &path)?;
         listing.push_str(&format!(
-            "{name}  volume {} of {vol_count}  segments {first}..{}\n",
+            "{name}  volume {} of {vol_count}  segments {first}-{}\n",
             vol + 1,
-            first + slots
+            first + slots - 1
         ));
         written.push(path);
     }

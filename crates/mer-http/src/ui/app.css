@@ -26,6 +26,7 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 .shell { display: grid; grid-template-columns: 200px 1fr; grid-template-rows: auto 1fr; min-height: 100vh; }
 .top { grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .top .brand { font-weight: 700; font-size: 16px; }
+.top .site { font-size: 13px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; }
 .top .spacer { flex: 1; }
 .nav { background: var(--panel); border-right: 1px solid var(--line); padding: 12px 8px; display: flex; flex-direction: column; gap: 2px; }
 .nav button { all: unset; cursor: pointer; padding: 8px 12px; border-radius: 6px; color: var(--ink); display: flex; justify-content: space-between; align-items: center; }
@@ -106,6 +107,9 @@ tr.click { cursor: pointer; }
 tr.click:hover td { background: rgba(127, 127, 127, 0.08); }
 .split { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
 .form small { display: block; margin-top: 2px; }
+.form > label.inline + div { margin-top: 8px; }
+/* a heading or form right below a table */
+.scroll + h3, .scroll + h4, .scroll + form, .empty + h3, .empty + h4, .empty + form { margin-top: 20px; }
 textarea { width: 100%; box-sizing: border-box; font: inherit; }
 .ranges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 12px; }
 .ranges .btn.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }

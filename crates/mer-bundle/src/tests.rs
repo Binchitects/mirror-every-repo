@@ -305,6 +305,67 @@ fn a_half_received_bundle_survives_a_restart() {
 }
 
 #[test]
+fn partly_received_bundles_are_listed_without_the_trust_file() {
+    let (c, v) = (side(), side());
+    change(&c.st, "r", &[("a", Some(&big(9, 40_000)))]);
+    let b = seal(&c, 8);
+    let n = b.params().segment_count;
+    assert!(n >= 8);
+    assert!(receiving_list(&v.st).unwrap().is_empty());
+    let vault = vault_on(&v, false);
+    let id = vault.offer_descriptor(b.descriptor_envelope()).unwrap();
+    // Segments 0, 1 and 4 have arrived; 2..4 and 5.. are still out.
+    for i in [0, 1, 4] {
+        assert_eq!(vault.offer_block(&id, i, &b.read_block(i).unwrap()), SlotOutcome::Accepted);
+    }
+    let list = receiving_list(&v.st).unwrap();
+    assert_eq!(list.len(), 1);
+    let r = &list[0];
+    assert_eq!((r.channel, r.seq, r.bundle_id), (CH, 1, id));
+    assert_eq!((r.segments_have, r.segments_total, r.bytes), (Some(3), Some(n), Some(b.stream_len())));
+    assert_eq!(r.missing, vec![2..4, 5..n]);
+    assert_eq!(r.created_at, Some(b.descriptor().created_at));
+    assert!(r.updated_at.is_some());
+
+    // The rest arrives: imported, and no longer listed.
+    for i in 0..n {
+        vault.offer_block(&id, i, &b.read_block(i).unwrap());
+    }
+    vault.import_ready().unwrap();
+    assert!(receiving_list(&v.st).unwrap().is_empty());
+
+    // Staging that is gone is still listed, as recorded, with nothing on disk.
+    let b2 = {
+        change(&c.st, "r", &[("b", Some(&big(3, 9_000)))]);
+        seal(&c, 8)
+    };
+    vault.offer_descriptor(b2.descriptor_envelope()).unwrap();
+    std::fs::remove_dir_all(v.dir.path().join("staging")).unwrap();
+    let list = receiving_list(&v.st).unwrap();
+    assert_eq!((list.len(), list[0].seq, list[0].segments_have, list[0].segments_total), (1, 2, None, None));
+}
+
+#[test]
+fn sealed_bundles_are_listed_with_their_repos_newest_first() {
+    let c = side();
+    assert!(sealed_list(&c.st).unwrap().is_empty());
+    change(&c.st, "a", &[("x", Some(&big(1, 5_000)))]);
+    change(&c.st, "b", &[("y", Some(b"y"))]);
+    let b1 = seal(&c, 8);
+    change(&c.st, "b", &[("z", Some(b"zz"))]);
+    let b2 = seal(&c, 8);
+    let list = sealed_list(&c.st).unwrap();
+    assert_eq!(list.iter().map(|s| s.seq).collect::<Vec<_>>(), vec![2, 1]);
+    assert_eq!((list[1].bundle_id, list[1].bytes, list[1].on_disk), (b1.id(), Some(b1.stream_len()), true));
+    assert_eq!(list[1].repos.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+    assert_eq!(list[1].repos[0].2, 5_000, "bytes added");
+    assert_eq!((list[0].bundle_id, list[0].repos.len(), list[0].repos[0].0.as_str()), (b2.id(), 1, "b"));
+    // A bundle whose files were removed cannot be written out any more.
+    std::fs::remove_dir_all(c.dir.path().join("sealed")).unwrap();
+    assert!(sealed_list(&c.st).unwrap().iter().all(|s| !s.on_disk && s.bytes.is_none()));
+}
+
+#[test]
 fn damaged_staging_is_detected_on_restart() {
     let (c, v) = (side(), side());
     change(&c.st, "r", &[("a", Some(&big(9, 20_000)))]);

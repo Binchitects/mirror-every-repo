@@ -221,12 +221,13 @@ impl Tx<'_> {
     // -------------------------------------------------------------- traffic
 
     pub fn traffic_add(&self, repo: &str, path: &str, hits: u64, bytes: u64, now: i64) -> Result<()> {
-        self.c.execute(
+        // Cached: run once per item of every counter flush.
+        self.c.prepare_cached(
             "INSERT INTO traffic(repo, path, hits, bytes, last_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(repo, path) DO UPDATE SET hits = hits + excluded.hits,
                bytes = bytes + excluded.bytes, last_at = excluded.last_at",
-            params![repo, path, hits as i64, bytes as i64, now],
-        )?;
+        )?
+        .execute(params![repo, path, hits as i64, bytes as i64, now])?;
         Ok(())
     }
 

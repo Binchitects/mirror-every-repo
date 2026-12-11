@@ -162,8 +162,8 @@ impl Tx<'_> {
     pub fn repo_get(&self, name: &str) -> Result<Option<Repo>> {
         Ok(self
             .c
+            .prepare_cached("SELECT id, name, format, quota_bytes, access, stale_after_days FROM repo WHERE name = ?1")?
             .query_row(
-                "SELECT id, name, format, quota_bytes, access, stale_after_days FROM repo WHERE name = ?1",
                 params![name],
                 |r| {
                     Ok(Repo {
@@ -596,12 +596,14 @@ impl Tx<'_> {
     pub fn lookup(&self, repo_id: i64, seq: u64, path: &str) -> Result<Option<EntryRec>> {
         let raw: Option<(i64, Vec<u8>, i64)> = self
             .c
-            .query_row(
+            .prepare_cached(
                 "SELECT e.role, b.digest, b.size
                    FROM snapshot_entry e JOIN blob b ON b.id = e.blob_id
                   WHERE e.repo_id = ?1 AND e.path = ?2 AND e.added_seq <= ?3
                     AND (e.removed_seq IS NULL OR e.removed_seq > ?3)
                   ORDER BY e.added_seq DESC LIMIT 1",
+            )?
+            .query_row(
                 params![repo_id, path, seq as i64],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -676,8 +678,8 @@ impl Tx<'_> {
     pub fn live(&self, repo_id: i64) -> Result<Option<Published>> {
         Ok(self
             .c
+            .prepare_cached("SELECT snapshot_seq, prev_seq, generation, kind FROM publish_pointer WHERE repo_id = ?1")?
             .query_row(
-                "SELECT snapshot_seq, prev_seq, generation, kind FROM publish_pointer WHERE repo_id = ?1",
                 params![repo_id],
                 |r| {
                     Ok(Published {

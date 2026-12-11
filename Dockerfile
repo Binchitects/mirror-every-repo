@@ -18,7 +18,14 @@ RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin mer \
  && chmod 700 /keys
 COPY --from=build /mer /usr/local/bin/mer
 USER mer
-ENV MER_DATA=/data
+# The root file system may be read-only: temporary files (gpg during apt
+# syncs, also from `docker exec <container> mer ...`) go into the volume.
+ENV MER_DATA=/data TMPDIR=/data/tmp
 VOLUME ["/data"]
+# Packages and the web panel (`mer run`).
+EXPOSE 8443 9443
+# `mer run` writes down its listeners; this asks each for /healthz.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 CMD ["mer", "healthcheck"]
 ENTRYPOINT ["mer"]
-CMD ["--help"]
+# The role comes from MER_ROLE (collector or vault); see docs/GUIDE.md.
+CMD ["run"]

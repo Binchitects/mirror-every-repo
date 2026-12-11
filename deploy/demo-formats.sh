@@ -28,6 +28,16 @@ MVN="docker compose exec -T mavenclient"
 step() { printf '\n=== %s ===\n' "$*"; }
 ok()   { printf '  OK: %s\n' "$*"; }
 fail() { printf '  FAILED: %s\n' "$*"; exit 1; }
+# Check that the vault's wishlist holds TEXT. The server writes wishes to
+# its database within 5 seconds of the request, so wait up to 10.
+wished() { # TEXT WHAT
+  for _ in $(seq 1 20); do
+    case "$($V mer wishlist)" in *"$1"*) ok "$2 is on the wishlist"; return ;; esac
+    sleep 0.5
+  done
+  $V mer wishlist | sed 's/^/  | /'
+  fail "$2 is not on the wishlist"
+}
 SEQ=0
 # Seal whatever changed on the collector and import it on the vault.
 carry() {
@@ -67,8 +77,7 @@ OUT=$($PY python -c 'import requests, urllib3, idna, certifi, charset_normalizer
 case "$OUT" in "requests "*) ok "installed from the vault and imports with all its dependencies: $OUT" ;; *) fail "import failed: $OUT" ;; esac
 if $PY sh -c "$PIP flask" >/dev/null 2>&1; then fail "flask was installable although it is not mirrored"
 else ok "a project that is not mirrored cannot be installed"; fi
-$V mer wishlist | sed 's/^/  | /'
-case "$($V mer wishlist)" in *simple/flask*) ok "the request for flask is on the wishlist" ;; *) fail "flask is not on the wishlist" ;; esac
+wished simple/flask "the request for flask"
 
 step "6. PyPI: act on the wishlist; only the new files cross"
 $C mer pypi sync pypi --python 3.12 -r requests -r flask | tail -3
@@ -95,7 +104,7 @@ if $NODE sh -c 'cd /tmp/app && grep -q "registry.npmjs.org" package-lock.json'; 
 else ok "nothing in the lockfile points at the upstream registry"; fi
 if $NODE sh -c "cd /tmp/app && $NPM left-pad" >/dev/null 2>&1; then fail "left-pad was installable although it is not mirrored"
 else ok "a package that is not mirrored cannot be installed"; fi
-case "$($V mer wishlist)" in *"npm  left-pad"*) ok "the request for left-pad is on the wishlist" ;; *) $V mer wishlist; fail "left-pad is not on the wishlist" ;; esac
+wished "npm  left-pad" "the request for left-pad"
 
 step "9. NuGet: mirror 'Serilog.Sinks.Console' for net8.0 from nuget.org"
 $C mer repo add nuget --format nuget
@@ -138,7 +147,7 @@ case "$OUT" in *"hello from the vault"*) ok "restored from the vault, built and 
 $NET sh -c 'ls /root/.nuget/packages' | tr -d '\r' | tr '\n' ' ' | sed 's/^/  packages restored: /'; echo
 if $NET sh -c 'cd /tmp/app && dotnet add package Dapper --version 2.1.35' >/dev/null 2>&1; then fail "Dapper was restorable although it is not mirrored"
 else ok "a package that is not mirrored cannot be restored"; fi
-case "$($V mer wishlist)" in *"nuget  dapper"*) ok "the request for Dapper is on the wishlist" ;; *) $V mer wishlist; fail "Dapper is not on the wishlist" ;; esac
+wished "nuget  dapper" "the request for Dapper"
 
 step "11. Cargo: mirror 'serde' (with derive), 'serde_json' and 'anyhow' from crates.io"
 $C mer repo add cargo --format cargo
@@ -177,7 +186,7 @@ case "$OUT" in *"hello from the vault"*) ok "fetched from the vault, built and r
 $RS sh -c 'cd /tmp/app && grep -c "^name = " Cargo.lock' | tr -d '\r' | sed 's/^/  packages in Cargo.lock: /'
 if $RS sh -c 'cd /tmp/app && cargo add --quiet rand@0.8 && cargo build --quiet' >/dev/null 2>&1; then fail "rand was buildable although it is not mirrored"
 else ok "a crate that is not mirrored cannot be used"; fi
-case "$($V mer wishlist)" in *"cargo  rand"*) ok "the request for rand is on the wishlist" ;; *) $V mer wishlist; fail "rand is not on the wishlist" ;; esac
+wished "cargo  rand" "the request for rand"
 
 step "13. Go: mirror 'cobra' and 'BurntSushi/toml' from proxy.golang.org, checked against sum.golang.org"
 $C mer repo add go --format go
@@ -210,7 +219,7 @@ case "$OUT" in *"hello from the vault"*) ok "fetched from the vault, built and r
 $GO sh -c 'cd /tmp/app && grep -c . go.sum' | tr -d '\r' | sed 's/^/  lines in go.sum: /'
 if $GO sh -c 'cd /tmp/app && go get github.com/google/uuid@v1.6.0' >/dev/null 2>&1; then fail "uuid was fetchable although it is not mirrored"
 else ok "a module that is not mirrored cannot be fetched"; fi
-case "$($V mer wishlist)" in *"go  github.com/google/uuid"*) ok "the request for google/uuid is on the wishlist" ;; *) $V mer wishlist; fail "google/uuid is not on the wishlist" ;; esac
+wished "go  github.com/google/uuid" "the request for google/uuid"
 
 step "15. Helm: mirror the 'cert-manager' chart from charts.jetstack.io"
 $C mer repo add helm --format helm
@@ -285,7 +294,7 @@ $APK apk upgrade --simulate 2>&1 | grep -q "Upgrading" && fail "apk upgrade left
 if $APK apk add jq >/dev/null 2>&1; then fail "jq was installable although it is not mirrored"
 else ok "a package that is not mirrored cannot be installed"; fi
 $APK apk del jq >/dev/null 2>&1 || true
-$V mer wishlist | grep -q "alpine  jq-" && ok "jq is on the vault's wishlist" || { $V mer wishlist; fail "jq is not on the wishlist"; }
+wished "alpine  jq-" "jq"
 
 step "21. Maven: build once on a connected machine, mirror exactly what it used, plus guava with its dependencies"
 # The project, written on both machines: commons-lang3 on the connected one,
@@ -345,7 +354,7 @@ $V sh -c 'grep "/maven/" /tmp/http.log | grep -c " 404 " || true' | tr -d '\r' |
 $MVN sh -c "cd /tmp/app && sed -i 's#</dependencies>#<dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.16</version></dependency></dependencies>#' pom.xml"
 if $MVN sh -c 'cd /tmp/app && mvn -B -q package' >/dev/null 2>&1; then fail "slf4j was usable although it is not mirrored"
 else ok "an artifact that is not mirrored cannot be used"; fi
-case "$($V mer wishlist)" in *"org.slf4j:slf4j-api:2.0.16"*) ok "the request for slf4j-api is on the wishlist" ;; *) $V mer wishlist; fail "slf4j-api is not on the wishlist" ;; esac
+wished "org.slf4j:slf4j-api:2.0.16" "the request for slf4j-api"
 
 step "23. RubyGems: mirror 'sinatra' and 'puma', and exactly what a connected machine's Gemfile.lock names"
 # A project locked on a connected machine: nokogiri, with its build for this platform.
@@ -383,7 +392,7 @@ $RB sh -c 'mkdir -p /app2 && cd /app2 && printf "source \"http://vault:8080/gems
 $RB sh -c 'cd /app2 && bundle exec rake --version' >/dev/null 2>&1 && ok "after a new snapshot, Bundler's kept index is replaced, not patched: rake installs" || fail "bundle install failed after the index changed"
 if $RB gem install --no-document --clear-sources --source http://vault:8080/gems/ rails >/dev/null 2>&1; then fail "rails was installable although it is not mirrored"
 else ok "a gem that is not mirrored cannot be installed"; fi
-case "$($V mer wishlist)" in *"gems  rails"*) ok "rails is on the wishlist" ;; *) $V mer wishlist; fail "rails is not on the wishlist" ;; esac
+wished "gems  rails" "rails"
 
 step "25. Composer: mirror 'monolog/monolog', and exactly what a connected machine's composer.lock names"
 $PHPB sh -c 'mkdir -p /proj && cd /proj && composer require --no-interaction --no-install --no-audit symfony/console:^7 >/dev/null 2>&1' || fail "the connected machine could not lock the project"
@@ -416,7 +425,7 @@ OUT=$($PHP sh -c 'cd /app2 && php -r '"'"'require "vendor/autoload.php"; echo (n
   && ok "the locked project installs at the locked version (symfony/console $GOT)" || { echo "locked $LOCKED, got $GOT: $OUT"; fail "the locked project did not install as locked"; }
 if $PHP sh -c 'mkdir -p /app3 && cd /app3 && composer require --no-interaction guzzlehttp/guzzle' >/dev/null 2>&1; then fail "guzzle was installable although it is not mirrored"
 else ok "a package that is not mirrored cannot be installed"; fi
-case "$($V mer wishlist)" in *"php  guzzlehttp/guzzle"*) ok "guzzle is on the wishlist" ;; *) $V mer wishlist; fail "guzzle is not on the wishlist" ;; esac
+wished "php  guzzlehttp/guzzle" "guzzle"
 
 step "27. Containers: mirror 'alpine:3.20' from Docker Hub"
 $C mer repo add hub --format oci
@@ -442,7 +451,7 @@ OUT=$(docker run --rm --network none "$IMG" cat /etc/alpine-release | tr -d '\r'
 case "$OUT" in 3.20*) ok "the image runs: Alpine $OUT" ;; *) fail "image did not run: $OUT" ;; esac
 if docker pull localhost:5005/hub/library/busybox:latest >/dev/null 2>&1; then fail "busybox was pullable although it is not mirrored"
 else ok "an image that is not mirrored cannot be pulled"; fi
-case "$($V mer wishlist)" in *"images/library/busybox:latest"*) ok "the request for busybox is on the wishlist" ;; *) $V mer wishlist; fail "busybox is not on the wishlist" ;; esac
+wished "images/library/busybox:latest" "the request for busybox"
 docker rmi -f "$IMG" >/dev/null 2>&1 || true
 docker rm -f mer-registry >/dev/null 2>&1 || true
 

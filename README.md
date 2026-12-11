@@ -77,24 +77,26 @@ The installer verifies the download against its checksum, installs what it needs
 The container image is the other way to run it:
 
 ```bash
-docker pull ghcr.io/binchitects/mirror-every-repo:1.4.0
+docker pull ghcr.io/binchitects/mirror-every-repo:1.5.0
 ```
+
+One image serves both sides. Its default command, `mer run`, starts a collector or a vault as `MER_ROLE` says and makes what is missing in the `/data` volume on the first start: the database, the collector's signing keys (it prints the public key), the vault's trust file from `MER_TRUST_KEYS`, and a self-signed TLS certificate. It serves packages on port 8443 and the web panel on 9443. There is no default password: give the first administrator's in `MER_ADMIN_PASSWORD_FILE`, or enter the one-time setup token from `docker logs` in the panel. The [guide](docs/GUIDE.md#with-the-container-image) has the `docker run` lines, and `deploy/compose-collector.yml` and `deploy/compose-vault.yml` are the same for Docker Compose.
 
 To build from source, see [Development](#development).
 
 ## How you use it
 
-A minimal real deployment is two hosts, each running the image with a volume for `/data` and one for `/keys`.
+A minimal real deployment is two hosts, a collector and a vault. The installer and `mer run` do the one-time pairing below for you; by hand it goes like this.
 
 **Once, to pair the two sides**
 
 ```text
 collector$ mer init
-collector$ mer key gen /keys/bundle.key           # prints the public key
+collector$ mer key gen /data/keys/bundle.key      # prints the public key
 vault$     mer init
 vault$     mer key trust /data/trust.txt <public key>
 vault$     mer user add admin --role admin        # prints a generated password once
-vault$     mer serve --tls-cert /keys/tls.crt --tls-key /keys/tls.key
+vault$     mer serve --tls-cert /data/keys/tls.crt --tls-key /data/keys/tls.key
 ```
 
 **On the collector, whenever you want to update the inside**
@@ -134,14 +136,14 @@ mer helm sync helm --upstream https://charts.jetstack.io -c cert-manager
 mer repo add hub --format oci
 mer oci sync hub -i library/alpine:3.20 -i library/nginx:1.27
 
-mer export seal --key /keys/bundle.key            # one bundle for everything that changed
+mer export seal                                   # one bundle for everything that changed
 mer export media --seq 1 --out /mnt/usb           # or: mer export diode --seq 1 --to vault:9000 ...
 ```
 
 **On the vault**
 
 ```text
-mer import media /mnt/usb                         # or: mer import diode --link-key /keys/link.key
+mer import media /mnt/usb                         # or: mer import diode --link-key /data/keys/link.key
 ```
 
 Then open the web panel at `https://vault:8080/ui/`, review what each new snapshot would change, approve it and publish it. The same is available as `mer approve`, `mer publish` and `mer rollback`. With `mer serve --jobs`, the panel also runs the rest: syncs and exports on the collector, imports on the vault (see the [guide](docs/GUIDE.md#run-it-from-the-web-panel)).

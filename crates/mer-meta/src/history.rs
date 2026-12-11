@@ -24,11 +24,12 @@ pub struct HistoryPoint {
 impl Tx<'_> {
     /// Add to a counter.
     pub fn history_add(&self, metric: &str, key: &str, hour: i64, delta: u64) -> Result<()> {
-        self.c.execute(
+        // Cached: run once per item of every counter flush.
+        self.c.prepare_cached(
             "INSERT INTO history(metric, key, hour, value) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(metric, key, hour) DO UPDATE SET value = value + excluded.value",
-            params![metric, key, hour, delta as i64],
-        )?;
+        )?
+        .execute(params![metric, key, hour, delta as i64])?;
         Ok(())
     }
 

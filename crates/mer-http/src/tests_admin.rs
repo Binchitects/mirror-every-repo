@@ -71,6 +71,7 @@ struct Resp {
     json: Value,
     text: String,
     set_cookie: Option<String>,
+    set_cookies: Vec<String>,
     headers: Vec<(String, String)>,
 }
 
@@ -118,10 +119,11 @@ impl Client {
         };
         let status = resp.status();
         let set_cookie = resp.header("Set-Cookie").map(str::to_string);
+        let set_cookies = resp.all("Set-Cookie").into_iter().map(str::to_string).collect();
         let headers = resp.headers_names().into_iter().map(|n| (n.clone(), resp.header(&n).unwrap_or("").to_string())).collect();
         let text = resp.into_string().unwrap_or_default();
         let json = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Resp { status, json, text, set_cookie, headers }
+        Resp { status, json, text, set_cookie, set_cookies, headers }
     }
 
     fn get(&self, path: &str) -> Resp {
@@ -145,7 +147,13 @@ fn nothing_in_the_api_works_without_signing_in() {
     let fake = Client { base: r.base.clone(), cookie: Some(format!("mer_session={}", "0".repeat(64))), csrf: Some("x".into()) };
     assert_eq!(fake.get("/api/overview").status, 401);
     // The only open calls: is-this-a-fresh-install, and sign-in itself.
-    assert_eq!(anon.get("/api/setup").json, json!({ "needs_setup": false }));
+    // A fresh vault has nothing to guess its role from.
+    assert_eq!(anon.get("/api/setup").json, json!({ "needs_setup": false, "setup_token": false, "role": null }));
+    // What `mer serve --site-role` says is shown before sign-in, and wins over a guess.
+    r.app.set_site_role(SiteRole::Vault);
+    assert_eq!(anon.get("/api/setup").json, json!({ "needs_setup": false, "setup_token": false, "role": "vault" }));
+    r.app.set_site_role(SiteRole::Collector);
+    assert_eq!(Client::login(&r, "vic").get("/api/jobs/forms").json["role"], "collector");
 }
 
 #[test]
@@ -168,6 +176,28 @@ fn sign_in_sets_a_locked_down_cookie_and_sign_out_ends_the_session() {
     assert_eq!(c.get("/api/me").json["user"], "admin");
     assert_eq!(c.post("/api/logout", json!({})).status, 200);
     assert_eq!(c.get("/api/me").status, 401, "the cookie is dead after sign-out");
+
+    // Named after the port, so two panels on one host (cookies are per
+    // host, not per port) do not sign each other out.
+    let port = r.base.rsplit(':').next().unwrap().to_string();
+    assert!(cookie.starts_with(&format!("mer_session_{port}=")), "{cookie}");
+    let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
+    let other = Client { base: r.base.clone(), cookie: Some(format!("mer_session_1={}; mer_session_{port}={token}", "0".repeat(64))), csrf: None };
+    assert_eq!(other.get("/api/me").json["user"], "admin", "the other panel's cookie is passed over");
+    // Two valid sessions: the old name sent first still loses to this
+    // port's, also behind more cookies than are tried.
+    let vic = Client::login(&r, "vic").cookie.unwrap().split_once('=').unwrap().1.to_string();
+    let junk: String = (2..12).map(|p| format!("mer_session_{p}={}; ", "0".repeat(64))).collect();
+    let both = Client { base: r.base.clone(), cookie: Some(format!("mer_session={vic}; {junk}mer_session_{port}={token}")), csrf: None };
+    assert_eq!(both.get("/api/me").json["user"], "admin", "this port's cookie wins");
+    // A cookie from before the names had ports still works, and signing
+    // out clears both names.
+    let old = Client { base: r.base.clone(), cookie: Some(format!("mer_session={token}")), csrf: resp.json["csrf"].as_str().map(str::to_string) };
+    assert_eq!(old.get("/api/me").json["user"], "admin");
+    let out = old.post("/api/logout", json!({}));
+    let cleared = &out.set_cookies;
+    assert!(cleared.iter().any(|c| c.starts_with(&format!("mer_session_{port}=;"))) && cleared.iter().any(|c| c.starts_with("mer_session=;")), "{cleared:?}");
+    assert_eq!(old.get("/api/me").status, 401);
 }
 
 #[test]
@@ -207,11 +237,12 @@ fn roles_limit_what_each_user_can_do() {
     assert_eq!(olga.post("/api/tokens", json!({ "name": "t" })).status, 403);
     assert_eq!(olga.post("/api/repos/tools/settings", json!({ "private": true })).status, 403);
     assert_eq!(olga.post("/api/repos/tools/snapshots/2/approve", json!({})).status, 200);
-    assert_eq!(olga.post("/api/maintenance/gc", json!({ "grace_hours": 24 })).status, 200);
+    assert_eq!(olga.post("/api/maintenance/gc", json!({ "grace_hours": 24 })).status, 403, "deleting content for good is for admins");
     // An admin can do all of it.
     assert_eq!(admin.get("/api/users").json.as_array().unwrap().len(), 3);
     assert_eq!(admin.post("/api/repos/tools/settings", json!({ "quota_bytes": 5_000_000 })).status, 200);
     assert_eq!(r.st.repo("tools").unwrap().quota_bytes, Some(5_000_000));
+    assert_eq!(admin.post("/api/maintenance/gc", json!({ "grace_hours": 24 })).status, 200);
 }
 
 #[test]
@@ -315,6 +346,14 @@ fn private_repositories_need_a_valid_token() {
     let other = admin.post("/api/tokens", json!({ "name": "other-only", "repo": "other" })).json["secret"].as_str().unwrap().to_string();
     assert_eq!(pkg.send("GET", "/tools/a.txt", None, &[("Authorization", &format!("Bearer {other}"))]).status, 401);
 
+    // The name of a private repository is not shown to just anyone.
+    let gauge = "mer_repo_live_snapshot{repo=\"tools\"}";
+    assert!(!pkg.get("/metrics").text.contains(gauge));
+    assert!(pkg.get("/metrics").text.contains("mer_repo_live_snapshot{repo=\"other\"}"));
+    assert!(admin.get("/metrics").text.contains(gauge), "signed in to the panel");
+    assert!(pkg.send("GET", "/metrics", None, &[("Authorization", &bearer)]).text.contains(gauge), "with a token for it");
+    assert!(!pkg.send("GET", "/metrics", None, &[("Authorization", &format!("Bearer {other}"))]).text.contains(gauge));
+
     assert_eq!(admin.post("/api/tokens/ci/revoke", json!({})).status, 200);
     assert_eq!(pkg.send("GET", "/tools/a.txt", None, &[("Authorization", &bearer)]).status, 401, "revoked");
     assert_eq!(pkg.get("/other/x").status, 200, "other repositories are unaffected");
@@ -388,6 +427,8 @@ fn panel_files_are_served_with_a_strict_content_policy() {
     assert_eq!(page.header("X-Frame-Options"), Some("DENY"));
     assert!(c.get("/ui/app.js").header("Content-Type").unwrap().starts_with("text/javascript"));
     assert!(c.get("/ui/app.css").header("Content-Type").unwrap().starts_with("text/css"));
+    assert_eq!(c.get("/ui/favicon.svg").header("Content-Type"), Some("image/svg+xml"));
+    assert!(page.text.contains("href=\"favicon.svg\""));
     assert_eq!(c.get("/ui/../meta.db").status, 404);
     assert_eq!(c.get("/ui/nope.js").status, 404);
     // The panel never builds pages from HTML strings, and loads nothing from other hosts.
@@ -520,6 +561,33 @@ fn tls_listener_serves_https_and_marks_the_cookie_secure() {
         HttpServer::start(r.app.clone(), ServerConfig { listen: "127.0.0.1:0".into(), tls: Some((b"junk".to_vec(), b"junk".to_vec())), ..Default::default() }),
         Err(HttpError::Tls(_))
     ));
+
+    // Keys as openssl writes them: RSA (PKCS#1), EC in PKCS#8, EC in SEC1.
+    for (kind, genkey) in [
+        ("rsa-pkcs1", vec!["genrsa", "-traditional", "-out", "KEY", "2048"]),
+        ("ec-pkcs8", vec!["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "KEY"]),
+        ("ec-sec1", vec!["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "KEY"]),
+    ] {
+        let key = dir.path().join(format!("{kind}.key"));
+        let cert = dir.path().join(format!("{kind}.pem"));
+        let args: Vec<&str> = genkey.iter().map(|a| if *a == "KEY" { key.to_str().unwrap() } else { a }).collect();
+        let out = Command::new("openssl").args(&args).output().unwrap();
+        assert!(out.status.success(), "{kind}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("openssl")
+            .args(["req", "-x509", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"])
+            .arg("-key").arg(&key).arg("-out").arg(&cert)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{kind}: {}", String::from_utf8_lossy(&out.stderr));
+        let server = HttpServer::start(
+            r.app.clone(),
+            ServerConfig { listen: "127.0.0.1:0".into(), threads: 2, access_log: false, tls: Some((std::fs::read(&cert).unwrap(), std::fs::read(&key).unwrap())), ..Default::default() },
+        )
+        .unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let (ok, body) = curl(&["--cacert", cert.to_str().unwrap(), &format!("https://localhost:{}/healthz", server.addr().port())]);
+        assert!(ok && body == "ok\n", "{kind}: {body}");
+        server.shutdown();
+    }
 }
 
 /// A server that runs jobs with a stand-in for the `mer` program: it prints
@@ -533,7 +601,7 @@ fn jobs_rig() -> (Rig, tempfile::TempDir) {
     std::fs::write(files.path().join("Cargo.lock"), "x").unwrap();
     std::fs::create_dir(files.path().join("usb")).unwrap();
     let exe = dir.path().join("fake-mer");
-    std::fs::write(&exe, "#!/bin/sh\necho \"ran: $*\"\ncase \"$*\" in *--crate=fail*) echo broken >&2; exit 3;; *--crate=slow*) sleep 30;; esac\n").unwrap();
+    std::fs::write(&exe, "#!/bin/sh\necho \"ran: $*\"\ncase \"$*\" in *--crate=fail*) echo broken >&2; exit 3;; *--crate=slow*|*--channel=0000000000000002*) sleep 30;; esac\n").unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = crate::jobs::JobsConfig { exe, data: dir.path().join("data"), files: Some(files.path().into()), bundle_key: Some("/keys/bundle.key".into()), apt_gnupghome: None };
     let app = App::with_jobs(st.clone(), cfg);
@@ -544,6 +612,35 @@ fn jobs_rig() -> (Rig, tempfile::TempDir) {
     let server = HttpServer::start(app.clone(), cfg).unwrap();
     let base = format!("http://{}", server.addr());
     (Rig { _dir: dir, st, app, base, server: Some(server) }, files)
+}
+
+/// A job marked running that no runner runs (left by a crash, or whose end
+/// could not be written) holds back no schedule: it is interrupted before
+/// the schedules start, and a cancel ends it.
+#[cfg(unix)]
+#[test]
+fn a_job_left_running_holds_back_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = Arc::new(Storage::open(dir.path().join("data")).unwrap());
+    let left = st.meta().write(|t| t.job_create("sync", "pypi", "[]", "olga", 1).and_then(|id| t.job_take(2).map(|_| id))).unwrap();
+    let cfg = crate::jobs::JobsConfig { exe: "/bin/true".into(), data: dir.path().join("data"), files: None, bundle_key: None, apt_gnupghome: None };
+    let app = App::with_jobs(st.clone(), cfg);
+    // No wait: the schedules may tick at once.
+    assert!(!st.meta().read(|t| t.job_active("sync", "pypi")).unwrap());
+    assert_eq!(st.meta().read(|t| t.job_get(left)).unwrap().unwrap().state, "interrupted");
+
+    app.auth().create_user("admin", PW, Role::Admin, "test").unwrap();
+    app.auth().create_user("olga", PW, Role::Operator, "test").unwrap();
+    let server = HttpServer::start(app.clone(), ServerConfig { listen: "127.0.0.1:0".into(), access_log: false, ..Default::default() }).unwrap();
+    let r = Rig { _dir: dir, st: st.clone(), app, base: format!("http://{}", server.addr()), server: Some(server) };
+    let olga = Client::login(&r, "olga");
+    // One transaction, so the runner cannot take it: running, but not run.
+    let stale = st.meta().write(|t| t.job_create("sync", "npm", "[]", "olga", 3).and_then(|id| t.job_take(4).map(|_| id))).unwrap();
+    assert!(st.meta().read(|t| t.job_active("sync", "npm")).unwrap());
+    assert_eq!(olga.post(&format!("/api/jobs/{stale}/cancel"), json!({})).status, 200);
+    assert_eq!(st.meta().read(|t| t.job_get(stale)).unwrap().unwrap().state, "interrupted");
+    assert!(!st.meta().read(|t| t.job_active("sync", "npm")).unwrap());
+    assert_eq!(olga.post(&format!("/api/jobs/{stale}/cancel"), json!({})).status, 409);
 }
 
 #[cfg(unix)]
@@ -597,9 +694,10 @@ fn syncs_run_from_the_panel_with_roles_audit_and_confined_paths() {
     assert!(failed.json["log"].as_str().unwrap().contains("broken"));
     let seal = wait_job(&vic, olga.post("/api/bundles/seal", json!({})).json["job"].as_u64().unwrap());
     assert!(seal.json["log"].as_str().unwrap().contains("export seal --key=/keys/bundle.key"));
+    r.st.meta().write(|t| t.channel_ensure(&CHAN, 1).and_then(|_| t.bundle_insert(&CHAN, 1, &mer_core::BundleId([5; 32]), 1))).unwrap();
     assert_eq!(olga.post("/api/bundles/export", json!({ "seq": 1, "out": "../outside" })).status, 400);
     let export = wait_job(&vic, olga.post("/api/bundles/export", json!({ "seq": 1, "out": "usb/b1", "volume_size": "4G" })).json["job"].as_u64().unwrap());
-    assert!(export.json["log"].as_str().unwrap().contains("export media --seq=1 --out=/"), "{}", export.json["log"]);
+    assert!(export.json["log"].as_str().unwrap().contains("export media --channel=0000000000000001 --seq=1 --out=/"), "{}", export.json["log"]);
     assert_eq!(olga.post("/api/bundles/export", json!({ "seq": 1, "out": "usb" })).status, 400, "an existing directory is not overwritten");
     let import = wait_job(&vic, olga.post("/api/bundles/import", json!({ "dir": "usb", "auto_publish": true })).json["job"].as_u64().unwrap());
     assert!(import.json["log"].as_str().unwrap().contains("import media /") && import.json["log"].as_str().unwrap().contains("--auto-publish"));
@@ -647,6 +745,8 @@ fn history_gives_the_charts_their_series() {
         assert_eq!(pkg.get("/tools/a.txt").status, 200);
     }
     assert_eq!(pkg.get("/tools/missing-1.0.tgz").status, 404);
+    // The charts show what the last flush of the counters wrote.
+    r.app.flush_traffic();
     // Something that happened earlier, and a size from before the window.
     let now_hour = mer_meta::hour_of(mer_storage::now_ms());
     r.st.meta()
@@ -752,6 +852,10 @@ fn a_repository_can_be_browsed_by_package_and_searched_by_file() {
     let tools = c.get("/api/repos/tools/files").json;
     assert_eq!((tools["snapshot"].as_u64(), tools["files"].as_u64()), (Some(1), Some(2)), "the published snapshot, not the newer one in quarantine");
     assert_eq!(c.get("/api/repos/tools/files?snapshot=2").json["files"], 2);
+    let older = c.get("/api/repos/tools/files?snapshot=1&q=gone").json;
+    assert_eq!((older["snapshot"].as_u64(), older["matching"].as_u64()), (Some(1), Some(1)), "an older snapshot can be browsed too");
+    assert_eq!(c.get("/api/repos/tools/files?snapshot=9").status, 404, "not an empty listing");
+    assert_eq!(c.get("/api/repos/tools/packages?snapshot=x").status, 400);
     assert_eq!(c.get("/api/repos/tools/packages").json["total_packages"], 0, "a raw repository has files, not packages");
     assert_eq!(c.get("/api/repos/nope/packages").status, 404);
 }
@@ -926,4 +1030,410 @@ fn schedules_queue_syncs_then_a_seal_and_keep_to_their_rule() {
     for action in ["schedule.set", "schedule.run", "schedule.delete"] {
         assert!(audit.contains(action), "{action} is not in the audit log");
     }
+}
+
+#[test]
+fn client_setup_says_where_clients_go_and_what_the_published_snapshot_holds() {
+    let r = rig();
+    // apt: snapshot 1 is published (trixie main and contrib, trixie-updates
+    // main); snapshot 2 adds a suite but is not published, so it is not shown.
+    r.st.create_repo("deb", "apt").unwrap();
+    let s1 = snapshot(&r.st, "deb", &[
+        ("dists/trixie/InRelease", b"r"),
+        ("dists/trixie/main/binary-amd64/Packages.gz", b"p1"),
+        ("dists/trixie/contrib/binary-amd64/Packages.gz", b"p2"),
+        ("dists/trixie-updates/InRelease", b"r2"),
+        ("dists/trixie-updates/main/binary-amd64/Packages.gz", b"p3"),
+        ("keys/site.asc", b"k"),
+    ]);
+    r.st.decide("deb", s1, true, "test").unwrap();
+    r.st.publish("deb", s1, "test").unwrap();
+    snapshot(&r.st, "deb", &[("dists/sid/InRelease", b"r3"), ("dists/sid/main/binary-amd64/Packages.gz", b"p4")]);
+    assert_eq!(Client::login(&r, "admin").post("/api/repos/deb/settings", json!({ "private": true })).status, 200);
+    // apk: only community is mirrored. Nothing is published at first, so
+    // nothing is shown; then snapshot 1 is published.
+    r.st.create_repo("alpine", "apk").unwrap();
+    let a1 = snapshot(&r.st, "alpine", &[("community/x86_64/APKINDEX.tar.gz", b"i"), ("community/x86_64/fzf-0.60.0-r1.apk", b"a")]);
+
+    let c = Client::login(&r, "vic");
+    let deb = c.get("/api/repos/deb/client").json;
+    assert_eq!(deb["apt_suites"], json!([{ "suite": "trixie", "components": ["main", "contrib"] }, { "suite": "trixie-updates", "components": ["main"] }]));
+    assert_eq!((deb["private"].clone(), deb["live"].clone()), (json!(true), json!(1)));
+    assert!(deb.get("apk_dirs").is_none());
+    let alpine = c.get("/api/repos/alpine/client").json;
+    assert_eq!((alpine["apk_dirs"].clone(), alpine["live"].clone()), (json!([]), Value::Null));
+    r.st.decide("alpine", a1, true, "test").unwrap();
+    r.st.publish("alpine", a1, "test").unwrap();
+    let alpine = c.get("/api/repos/alpine/client").json;
+    assert_eq!((alpine["apk_dirs"].clone(), alpine["live"].clone()), (json!(["community"]), json!(1)));
+    assert_eq!(c.get("/api/repos/tools/client").json["apt_suites"], Value::Null);
+    assert_eq!(c.get("/api/repos/nope/client").status, 404);
+    assert_eq!(Client::new(&r).get("/api/repos/deb/client").status, 401);
+
+    // Panel and packages on one listener, nothing configured: the panel uses its own address.
+    assert_eq!((deb["public_url"].clone(), deb["packages_here"].clone()), (Value::Null, json!(true)));
+    // Configured: every client line uses it.
+    r.app.set_client_address(ClientAddress { public_url: Some("https://vault.example:8443".into()), packages_port: Some(8443), own_certificate: Some("/data/tls/cert.pem".into()) });
+    let deb = c.get("/api/repos/deb/client").json;
+    assert_eq!((deb["public_url"].clone(), deb["packages_port"].clone()), (json!("https://vault.example:8443"), json!(8443)));
+    assert_eq!(deb["certificate"], "/data/tls/cert.pem", "the file clients are given to trust");
+
+    // A panel on a listener of its own says so, and where the packages are.
+    let admin_only = HttpServer::start(
+        r.app.clone(),
+        ServerConfig { listen: "127.0.0.1:0".into(), threads: 2, access_log: false, packages: false, ..Default::default() },
+    )
+    .unwrap();
+    let mut adm = Client { base: format!("http://{}", admin_only.addr()), cookie: None, csrf: None };
+    let login = adm.post("/api/login", json!({ "user": "vic", "password": PW }));
+    adm.cookie = Some(login.set_cookie.unwrap().split(';').next().unwrap().to_string());
+    r.app.set_client_address(ClientAddress { public_url: None, packages_port: Some(8443), own_certificate: None });
+    let v = adm.get("/api/repos/deb/client").json;
+    assert_eq!((v["public_url"].clone(), v["packages_here"].clone(), v["packages_port"].clone()), (Value::Null, json!(false), json!(8443)));
+    admin_only.shutdown();
+}
+
+#[test]
+fn the_public_url_is_an_origin_and_nothing_else() {
+    for ok in ["https://vault.example:8443", "http://vault", "https://vault.example/", "http://10.0.0.5:8080", "https://[fd00::5]:8443", "http://[::1]"] {
+        assert_eq!(parse_public_url(ok), Ok(ok.trim_end_matches('/').to_string()), "{ok}");
+    }
+    for bad in [
+        "vault.example:8443",
+        "ftp://vault",
+        "https://",
+        "https://vault.example:8443/mirror",
+        "https://user:pw@vault.example",
+        "https://vault.example?x=1",
+        "https://vault.example:0",
+        "https://vault.example:99999",
+        "https://vault.example:",
+        "https://fd00::5",
+        "https://[fd00::5",
+        "https://vault example",
+        "https://[zz]",
+        "https://ex%ample:8443",
+        "https://a^b",
+        "https://fd00::1:8443",
+    ] {
+        assert!(parse_public_url(bad).is_err(), "{bad}");
+    }
+}
+
+const CHAN: mer_core::ChannelId = mer_core::ChannelId([0, 0, 0, 0, 0, 0, 0, 1]);
+
+/// Record that `repo` waits on the vault, in the channel's import state.
+fn stuck(st: &Storage, repo: &str, state: &str) {
+    let id = st.repo(repo).unwrap().id;
+    st.meta()
+        .write(|t| {
+            t.channel_ensure(&CHAN, 1)?;
+            let row = mer_meta::RepoImport { applied_seq: 1, chain_root: mer_core::SnapshotId::genesis(), state: state.into(), detail: "over quota".into() };
+            t.repo_import_set(&CHAN, id, &row)
+        })
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn stuck_repositories_are_retried_by_hand_and_when_their_quota_is_raised() {
+    let (r, _files) = jobs_rig();
+    let (admin, olga, vic) = (Client::login(&r, "admin"), Client::login(&r, "olga"), Client::login(&r, "vic"));
+    r.st.create_repo("deb", "raw").unwrap();
+    stuck(&r.st, "deb", "quota_blocked");
+    let deb = r.st.repo("deb").unwrap().id;
+    r.st.meta().write(|t| t.repo_set_quota(deb, Some(1000))).unwrap();
+
+    assert_eq!(vic.post("/api/bundles/retry", json!({ "channel": CHAN.to_hex() })).status, 403);
+    assert_eq!(olga.post("/api/bundles/retry", json!({ "channel": "not hex" })).status, 400);
+    assert_eq!(olga.post("/api/bundles/retry", json!({ "channel": "00000000000000ff" })).status, 404);
+    let job = olga.post("/api/bundles/retry", json!({ "channel": CHAN.to_hex() }));
+    assert_eq!(job.status, 200, "{}", job.text);
+    let done = wait_job(&vic, job.json["job"].as_u64().unwrap());
+    assert_eq!((done.json["kind"].as_str(), done.json["actor"].as_str()), (Some("retry"), Some("olga")));
+    let log = done.json["log"].as_str().unwrap();
+    assert!(log.contains("import retry --channel=0000000000000001") && !log.contains("--auto-publish"), "{log}");
+    let published = wait_job(&vic, olga.post("/api/bundles/retry", json!({ "channel": CHAN.to_hex(), "auto_publish": true })).json["job"].as_u64().unwrap());
+    assert!(published.json["log"].as_str().unwrap().contains("--auto-publish"));
+
+    // Lowering a limit, or setting one where there was none, frees nothing.
+    assert_eq!(admin.post("/api/repos/deb/settings", json!({ "quota_bytes": 500 })).json, json!({ "ok": true }));
+    // Raising it applies what waited.
+    let raised = admin.post("/api/repos/deb/settings", json!({ "quota_bytes": 5_000_000 }));
+    assert_eq!(raised.json["retry"], "queued", "{}", raised.text);
+    let retry = wait_job(&vic, raised.json["jobs"][0].as_u64().unwrap());
+    assert!(retry.json["log"].as_str().unwrap().contains("import retry --channel=0000000000000001"));
+    assert_eq!(retry.json["actor"], "admin");
+    // A repository that is not waiting is left alone.
+    stuck(&r.st, "deb", "ok");
+    assert_eq!(admin.post("/api/repos/deb/settings", json!({ "quota_bytes": null })).json, json!({ "ok": true }));
+
+    // One retry at a time: a second waits for nothing while the first is queued.
+    admin.post("/api/repos", json!({ "name": "rust", "format": "cargo" }));
+    admin.post("/api/repos/rust/source", json!({ "spec": { "crate": ["slow"] } }));
+    let slow = olga.post("/api/repos/rust/sync", json!({})).json["job"].as_u64().unwrap();
+    // Asked for at the same moment, still only one is queued.
+    let statuses: Vec<u16> = std::thread::scope(|s| {
+        let asks: Vec<_> = (0..8).map(|_| s.spawn(|| olga.post("/api/bundles/retry", json!({ "channel": CHAN.to_hex() })).status)).collect();
+        asks.into_iter().map(|a| a.join().unwrap()).collect()
+    });
+    assert_eq!((statuses.iter().filter(|&&s| s == 200).count(), statuses.iter().filter(|&&s| s == 409).count()), (1, 7), "{statuses:?}");
+    // A raise while one waits names that job instead of an empty list.
+    stuck(&r.st, "deb", "quota_blocked");
+    r.st.meta().write(|t| t.repo_set_quota(deb, Some(1000))).unwrap();
+    let again = admin.post("/api/repos/deb/settings", json!({ "quota_bytes": 5_000_000 }));
+    assert_eq!(again.json["jobs"].as_array().unwrap().len(), 1, "{}", again.text);
+    // Two exports cannot be queued into one directory.
+    r.st.meta().write(|t| t.bundle_insert(&CHAN, 1, &mer_core::BundleId([5; 32]), 1)).unwrap();
+    let export = json!({ "seq": 1, "out": "usb-twice" });
+    assert_eq!(olga.post("/api/bundles/export", export.clone()).status, 200);
+    assert_eq!(olga.post("/api/bundles/export", export).status, 400);
+    // Who skipped the review stays in the audit log.
+    assert!(admin.get("/api/audit").text.contains("job.publish_without_review"));
+    olga.post(&format!("/api/jobs/{slow}/cancel"), json!({}));
+    assert!(admin.get("/api/audit").text.contains("job.retry"));
+
+    // A retry that is already running does not stand in for a new one: it
+    // may have passed a repository before the change that asks again.
+    const SLOW: mer_core::ChannelId = mer_core::ChannelId([0, 0, 0, 0, 0, 0, 0, 2]);
+    r.st.meta().write(|t| t.channel_ensure(&SLOW, 1)).unwrap();
+    let running = olga.post("/api/bundles/retry", json!({ "channel": SLOW.to_hex() })).json["job"].as_u64().unwrap();
+    for _ in 0..100 {
+        if olga.get(&format!("/api/jobs/{running}")).json["state"] == "running" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let next = olga.post("/api/bundles/retry", json!({ "channel": SLOW.to_hex() }));
+    assert_eq!(next.status, 200, "{}", next.text);
+    assert_ne!(next.json["job"].as_u64(), Some(running));
+    olga.post(&format!("/api/jobs/{running}/cancel"), json!({}));
+}
+
+#[test]
+fn without_jobs_a_raised_quota_says_a_retry_is_needed() {
+    let r = rig();
+    let admin = Client::login(&r, "admin");
+    stuck(&r.st, "tools", "quota_blocked");
+    let tools = r.st.repo("tools").unwrap().id;
+    r.st.meta().write(|t| t.repo_set_quota(tools, Some(10))).unwrap();
+    let resp = admin.post("/api/repos/tools/settings", json!({ "quota_bytes": null }));
+    assert_eq!(resp.json, json!({ "ok": true, "retry": "needed" }));
+    assert_eq!(r.st.repo("tools").unwrap().quota_bytes, None, "the setting is saved all the same");
+    let retry = admin.post("/api/bundles/retry", json!({ "channel": CHAN.to_hex() }));
+    assert_eq!(retry.status, 409);
+    assert!(retry.text.contains("--jobs"));
+}
+
+#[test]
+fn bundles_sealed_here_and_bundles_partly_received_are_listed() {
+    let r = rig();
+    let vic = Client::login(&r, "vic");
+    assert_eq!(vic.get("/api/bundles/sealed").json, json!([]));
+    assert_eq!(vic.get("/api/bundles/receiving").json, json!([]));
+    assert_eq!(vic.get("/api/jobs/forms").json["role"], Value::Null, "nothing sealed or received yet");
+    // A vault as installed: no trust file yet, nothing imported, but a public address.
+    r.app.set_client_address(ClientAddress { public_url: Some("https://vault.example:8443".into()), packages_port: None, own_certificate: None });
+    assert_eq!(vic.get("/api/jobs/forms").json["role"], "vault");
+    r.app.set_client_address(ClientAddress::default());
+
+    // A collector's ledger: bundle 1 carries tools; its files are not on disk.
+    let id = mer_core::BundleId([5; 32]);
+    let tools = r.st.repo("tools").unwrap().id;
+    r.st.meta()
+        .write(|t| {
+            t.channel_ensure(&CHAN, 1)?;
+            t.bundle_insert(&CHAN, 1, &id, 1_700_000_000_000)?;
+            let g = mer_core::SnapshotId::genesis();
+            let ops = mer_core::Digest([1; 32]);
+            t.step_insert(&CHAN, &mer_meta::StepRow { repo_id: tools, bundle_seq: 1, snapshot_seq: 1, prev_bundle_seq: 0, prev_root: g, root: g, ops, op_count: 2, added_bytes: 6 })?;
+            t.channel_set_head(&CHAN, 1)
+        })
+        .unwrap();
+    let sealed = vic.get("/api/bundles/sealed").json;
+    assert_eq!(sealed[0]["seq"], 1);
+    assert_eq!(sealed[0]["channel"], "0000000000000001");
+    assert_eq!((sealed[0]["on_disk"].clone(), sealed[0]["bytes"].clone()), (json!(false), Value::Null));
+    assert_eq!(sealed[0]["repos"], json!([{ "repo": "tools", "files": 2, "bytes": 6 }]));
+    assert_eq!(vic.get("/api/jobs/forms").json["role"], "collector");
+
+    // A vault's: bundle 2 is being received.
+    r.st.meta().write(|t| t.bundle_import_set(&CHAN, 2, &mer_core::BundleId([6; 32]), "receiving", 1)).unwrap();
+    let receiving = vic.get("/api/bundles/receiving").json;
+    assert_eq!((receiving[0]["seq"].clone(), receiving[0]["segments_have"].clone()), (json!(2), Value::Null));
+    assert_eq!(vic.get("/api/jobs/forms").json["role"], "vault");
+    let _ = &r.app;
+}
+
+#[cfg(unix)]
+#[test]
+fn exports_are_of_a_sealed_bundle_and_say_its_channel() {
+    let (r, _files) = jobs_rig();
+    let (olga, vic) = (Client::login(&r, "olga"), Client::login(&r, "vic"));
+    r.st.meta().write(|t| t.channel_ensure(&CHAN, 1).map(|_| ())).unwrap();
+    assert_eq!(olga.post("/api/bundles/export", json!({ "seq": 3, "out": "usb/b3" })).status, 404, "nothing sealed");
+    r.st.meta().write(|t| t.bundle_insert(&CHAN, 3, &mer_core::BundleId([5; 32]), 1)).unwrap();
+    assert_eq!(olga.post("/api/bundles/export", json!({ "seq": 3, "out": "usb/b3", "channel": "00000000000000ff" })).status, 404);
+    let job = olga.post("/api/bundles/export", json!({ "seq": 3, "out": "usb/b3", "channel": CHAN.to_hex() }));
+    assert_eq!(job.status, 200, "{}", job.text);
+    let log = wait_job(&vic, job.json["job"].as_u64().unwrap()).json["log"].as_str().unwrap().to_string();
+    assert!(log.contains("export media --channel=0000000000000001 --seq=3 --out=/"), "{log}");
+}
+
+#[test]
+fn garbage_collection_is_for_admins_and_audited() {
+    let r = rig();
+    let admin = Client::login(&r, "admin");
+    let resp = admin.post("/api/maintenance/gc", json!({ "grace_hours": 0 }));
+    assert_eq!(resp.status, 200, "{}", resp.text);
+    assert!(resp.json["deleted"].is_u64());
+    let audit = admin.get("/api/audit").json;
+    let row = audit["rows"].as_array().unwrap().iter().find(|r| r["action"] == "maintenance.gc").expect("audited").clone();
+    assert_eq!(row["actor"], "admin");
+    assert!(row["detail"].as_str().unwrap().starts_with("grace 1 h"), "never less than an hour: {}", row["detail"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn garbage_collection_is_a_job_where_jobs_run() {
+    let (r, _files) = jobs_rig();
+    let admin = Client::login(&r, "admin");
+    let job = admin.post("/api/maintenance/gc", json!({ "grace_hours": 48 }));
+    assert_eq!(job.status, 200, "{}", job.text);
+    let done = wait_job(&admin, job.json["job"].as_u64().unwrap());
+    assert_eq!(done.json["kind"], "gc");
+    assert!(done.json["log"].as_str().unwrap().contains(" gc --grace-hours=48"));
+}
+
+#[test]
+fn an_admin_sets_the_password_of_another_local_user() {
+    let r = rig();
+    let (admin, olga) = (Client::login(&r, "admin"), Client::login(&r, "olga"));
+    let vic = Client::login(&r, "vic");
+    assert_eq!(olga.post("/api/users/vic", json!({ "password": "a brand new password" })).status, 403);
+    assert_eq!(admin.post("/api/users/vic", json!({ "password": "short" })).status, 400);
+    assert_eq!(admin.post("/api/users/vic", json!({ "password": "a brand new password" })).status, 200);
+    assert_eq!(vic.get("/api/me").status, 401, "their sessions end");
+    assert_eq!(Client::new(&r).post("/api/login", json!({ "user": "vic", "password": "a brand new password" })).status, 200);
+    // Your own goes through Change my password, which asks for the current one.
+    assert_eq!(admin.post("/api/users/admin", json!({ "password": "a brand new password" })).status, 400);
+    // Directory users have their password in the directory.
+    r.st.meta().write(|t| t.user_create("dana", mer_auth::DIRECTORY_USER, "viewer", 0)).unwrap();
+    let dana = admin.post("/api/users/dana", json!({ "password": "a brand new password" }));
+    assert_eq!(dana.status, 400);
+    assert!(dana.text.contains("directory"));
+    let audit = admin.get("/api/audit").text;
+    assert!(audit.contains("user.password"));
+}
+
+/// `mer run` on an empty data directory: the panel's first-run screen
+/// creates the administrator with the token the server printed, once.
+#[test]
+fn the_setup_token_creates_the_first_administrator_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = Arc::new(Storage::open(dir.path()).unwrap());
+    let app = App::new(st.clone());
+    let cfg = ServerConfig { listen: "127.0.0.1:0".into(), threads: 4, access_log: false, ..Default::default() };
+    let server = HttpServer::start(app.clone(), cfg).unwrap();
+    let r = Rig { _dir: dir, st, app: app.clone(), base: format!("http://{}", server.addr()), server: Some(server) };
+    let anon = Client::new(&r);
+    let setup = anon.get("/api/setup").json;
+    assert_eq!((setup["needs_setup"].as_bool(), setup["setup_token"].as_bool()), (Some(true), Some(false)), "`mer serve` offers no token");
+
+    let token = app.auth().new_setup_token();
+    assert_eq!(anon.get("/api/setup").json["setup_token"], json!(true));
+    let wrong = anon.post("/api/setup", json!({ "token": "0".repeat(32), "user": "root", "password": PW }));
+    assert_eq!(wrong.status, 400, "{}", wrong.text);
+    let made = anon.post("/api/setup", json!({ "token": token, "user": "root", "password": PW }));
+    assert_eq!(made.status, 200, "{}", made.text);
+    assert_eq!(made.json["role"], json!("admin"));
+    let mut c = Client::new(&r);
+    c.cookie = Some(made.set_cookie.expect("signed in").split(';').next().unwrap().to_string());
+    assert_eq!(c.get("/api/me").json["user"], json!("root"));
+
+    let after = anon.get("/api/setup").json;
+    assert_eq!((after["needs_setup"].as_bool(), after["setup_token"].as_bool()), (Some(false), Some(false)));
+    assert_eq!(anon.post("/api/setup", json!({ "token": token, "user": "eve", "password": PW })).status, 403, "used up");
+    assert!(r.st.meta().read(|t| t.audit_list(10)).unwrap().iter().any(|a| a.detail.contains("setup token")));
+}
+
+/// Behind a trusted proxy, sign-in limits count each client it names, so
+/// one client's wrong passwords do not lock out everybody else. From
+/// anywhere else the header is ignored.
+#[test]
+fn sign_in_limits_count_the_client_a_trusted_proxy_names() {
+    let r = rig();
+    let proxied = HttpServer::start(
+        r.app.clone(),
+        ServerConfig {
+            listen: "127.0.0.1:0".into(),
+            threads: 2,
+            access_log: false,
+            trusted_proxies: vec![IpNet::parse("127.0.0.0/8").unwrap()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let via = Client { base: format!("http://{}", proxied.addr()), cookie: None, csrf: None };
+    let as_client = |c: &Client, ip: &str, password: &str| {
+        c.send("POST", "/api/login", Some(json!({ "user": "admin", "password": password })), &[("X-Forwarded-For", ip)]).status
+    };
+    for _ in 0..5 {
+        assert_eq!(as_client(&via, "192.0.2.1", "wrong"), 401);
+    }
+    assert_eq!(as_client(&via, "192.0.2.1", PW), 429, "that client is locked out");
+    assert_eq!(as_client(&via, "192.0.2.2", PW), 200, "another one behind the same proxy is not");
+    // Not a trusted proxy: the header is the client's own claim, ignored.
+    let direct = Client::new(&r);
+    for _ in 0..5 {
+        assert_eq!(as_client(&direct, "192.0.2.3", "wrong"), 401);
+    }
+    assert_eq!(as_client(&direct, "192.0.2.4", PW), 429, "counted as 127.0.0.1, whatever it says");
+    proxied.shutdown();
+}
+
+/// Connections that never finish a TLS handshake are closed after 2 s
+/// while the server is short of connection slots (10 s otherwise).
+#[test]
+fn silent_tls_handshakes_are_cut_short_when_crowded() {
+    use std::io::Read;
+    use std::process::Command;
+    if !Command::new("openssl").arg("version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: needs openssl");
+        return;
+    }
+    let r = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    let made = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=localhost"])
+        .arg("-keyout").arg(&key).arg("-out").arg(&cert)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let server = HttpServer::start(
+        r.app.clone(),
+        ServerConfig {
+            listen: "127.0.0.1:0".into(),
+            threads: 2,
+            access_log: false,
+            max_connections: 20,
+            max_connections_per_client: Some(20),
+            tls: Some((std::fs::read(&cert).unwrap(), std::fs::read(&key).unwrap())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let silent: Vec<std::net::TcpStream> = (0..19).map(|_| std::net::TcpStream::connect(server.addr()).unwrap()).collect();
+    // Closed until the server has room again, after 2 s and not 10.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let closed = silent
+        .into_iter()
+        .filter(|s| {
+            s.set_nonblocking(true).unwrap();
+            matches!((&*s).read(&mut [0u8; 16]), Ok(0)) || matches!((&*s).read(&mut [0u8; 16]), Err(e) if e.kind() != std::io::ErrorKind::WouldBlock)
+        })
+        .count();
+    assert!((2..19).contains(&closed), "{closed} closed");
+    server.shutdown();
 }

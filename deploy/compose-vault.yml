@@ -1,0 +1,43 @@
+# The vault (inside the air gap), from the same image as the collector:
+#
+#   MER_TRUST_KEYS=<the collector's bundle public key> docker compose -f compose-vault.yml up -d
+#   docker compose -f compose-vault.yml logs vault    # the one-time setup token
+#
+# Open https://<this host>:9443/ui/, enter the setup token and create the
+# first administrator. Imports (from /media) and publishing are done in the
+# panel; package clients use port 8443.
+services:
+  vault:
+    image: ${MER_IMAGE:-ghcr.io/binchitects/mirror-every-repo:latest}
+    restart: unless-stopped
+    hostname: vault
+    environment:
+      MER_ROLE: vault
+      # The address package clients use; also put in the TLS certificate.
+      MER_PUBLIC_URL: https://${MER_HOSTNAME:-vault}:8443
+      # The collector keys to trust (comma-separated). Instead, mount a trust
+      # file and set MER_TRUST_FILE, or add a key later without a restart:
+      #   docker compose exec vault mer key trust /data/trust.txt <key>
+      MER_TRUST_KEYS: ${MER_TRUST_KEYS:-}
+      # Your own certificate instead of the self-signed one:
+      # MER_TLS_CERT: /certs/tls.crt
+      # MER_TLS_KEY: /certs/tls.key
+      # Behind a TLS proxy instead, naming it so that sign-in limits and logs
+      # see each client (from X-Forwarded-For), not the proxy:
+      # MER_PLAIN_HTTP: "true"
+      # MER_TRUSTED_PROXIES: 10.0.0.5
+    ports:
+      - "8443:8443"               # packages, for every client
+      - "127.0.0.1:9443:9443"     # web panel: keep it on an administration address
+    volumes:
+      - vault-data:/data          # database, store, trust file, certificate
+      - media:/media              # bundles to import; for a USB disk: /mnt/usb:/media
+      # - ./certs:/certs:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15s
+
+volumes:
+  vault-data:
+  media:

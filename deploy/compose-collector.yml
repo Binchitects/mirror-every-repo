@@ -1,0 +1,40 @@
+# The collector (internet side), from the one image, with `mer run`:
+#
+#   printf '%s\n' 'a long admin password' > admin-password && chmod 644 admin-password
+#   docker compose -f compose-collector.yml up -d
+#   docker compose -f compose-collector.yml logs collector    # the bundle public key for the vault
+#
+# Then open https://<this host>:9443/ui/ and sign in as admin. Repositories,
+# sources, syncs, seals and exports are all done in the panel. Exports are
+# written to /media: mount the removable disk there.
+services:
+  collector:
+    image: ${MER_IMAGE:-ghcr.io/binchitects/mirror-every-repo:latest}
+    restart: unless-stopped
+    hostname: collector
+    environment:
+      MER_ROLE: collector
+      # The first administrator's password, read while no user exists.
+      MER_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+      # Upstream through a proxy:
+      # HTTPS_PROXY: http://proxy.example:3128
+      # NO_PROXY: localhost,127.0.0.1
+    secrets: [admin_password]
+    ports:
+      - "9443:9443"          # web panel (HTTPS, self-signed until you give a certificate)
+      # - "8443:8443"        # packages, to try what was synced
+    volumes:
+      - collector-data:/data # database, store, keys, certificate
+      - media:/media         # exports; for a USB disk: /mnt/usb:/media (writable by uid 10001)
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15s
+
+secrets:
+  admin_password:
+    file: ./admin-password   # readable by uid 10001 (mode 644, or owned by 10001)
+
+volumes:
+  collector-data:
+  media:

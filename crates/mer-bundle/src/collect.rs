@@ -317,6 +317,63 @@ pub fn seal_bundle(
     Ok(Some(SealedBundle { st: st.clone(), desc, envelope, params, plan, tree }))
 }
 
+/// Decode a descriptor this data directory wrote itself (a sealed bundle's
+/// spool, or one the vault accepted into staging after checking its
+/// signature). No trust check: only for reading back what is already ours.
+pub(crate) fn read_own_descriptor(envelope: &[u8]) -> Result<Descriptor> {
+    let damaged = || BundleError::Format(FormatError::Integrity("stored descriptor".into()));
+    let body_len = u32::from_be_bytes(envelope.get(4..8).and_then(|b| b.try_into().ok()).ok_or_else(damaged)?) as usize;
+    let body = envelope.get(8..8usize.saturating_add(body_len)).ok_or_else(damaged)?;
+    Ok(mer_bundle_format::from_cbor(body)?)
+}
+
+/// A bundle sealed on this collector, for listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedInfo {
+    pub channel: ChannelId,
+    pub seq: u64,
+    pub bundle_id: BundleId,
+    pub created_at: i64,
+    /// Size of the bundle's stream; `None` when its files are gone.
+    pub bytes: Option<u64>,
+    /// Whether it can still be written out (its spool is on disk).
+    pub on_disk: bool,
+    /// Repos it carries changes of: name, files changed, bytes added.
+    pub repos: Vec<(String, u32, u64)>,
+}
+
+/// Every bundle sealed here, newest first. Reads only the database and the
+/// small descriptor of each bundle, so it is cheap.
+pub fn sealed_list(st: &Storage) -> Result<Vec<SealedInfo>> {
+    let (channels, names) = st.meta().read(|t| {
+        let names: std::collections::HashMap<i64, String> = t.repo_list()?.into_iter().map(|r| (r.id, r.name)).collect();
+        Ok((t.channel_list()?, names))
+    })?;
+    let mut out = Vec::new();
+    for ch in channels.iter().filter(|c| c.head_seq > 0) {
+        for b in st.meta().read(|t| t.bundle_list(&ch.id))? {
+            let steps = st.meta().read(|t| t.bundle_steps(&ch.id, b.seq))?;
+            let dir = spool_dir(st, &ch.id, ch.epoch, b.seq);
+            let desc = std::fs::read(dir.join("descriptor.bin")).ok().and_then(|e| read_own_descriptor(&e).ok());
+            let on_disk = desc.as_ref().is_some_and(|d| d.bundle_id == b.bundle_id) && dir.join("index.bin").is_file();
+            out.push(SealedInfo {
+                channel: ch.id,
+                seq: b.seq,
+                bundle_id: b.bundle_id,
+                created_at: b.created_at,
+                bytes: desc.filter(|_| on_disk).map(|d| d.stream_len),
+                on_disk,
+                repos: steps
+                    .iter()
+                    .map(|s| (names.get(&s.repo_id).cloned().unwrap_or_else(|| format!("#{}", s.repo_id)), s.op_count, s.added_bytes))
+                    .collect(),
+            });
+        }
+    }
+    out.sort_by_key(|b| std::cmp::Reverse((b.created_at, b.seq)));
+    Ok(out)
+}
+
 /// A sealed bundle, ready to be handed to any transport, any number of times.
 pub struct SealedBundle {
     st: Arc<Storage>,
@@ -340,15 +397,7 @@ impl SealedBundle {
         }
         let envelope = std::fs::read(dir.join("descriptor.bin"))?;
         // Our own spool: decode without a trust check, but still validate shape.
-        let body_len = u32::from_be_bytes(
-            envelope.get(4..8).and_then(|b| b.try_into().ok()).ok_or_else(|| {
-                BundleError::Format(FormatError::Integrity("spooled descriptor".into()))
-            })?,
-        ) as usize;
-        let body = envelope
-            .get(8..8 + body_len)
-            .ok_or_else(|| BundleError::Format(FormatError::Integrity("spooled descriptor".into())))?;
-        let desc: Descriptor = mer_bundle_format::from_cbor(body)?;
+        let desc = read_own_descriptor(&envelope)?;
         let params = params_of(&desc)?;
         let manifest = std::fs::read(dir.join("manifest.bin"))?;
         let index_bytes = std::fs::read(dir.join("index.bin"))?;
